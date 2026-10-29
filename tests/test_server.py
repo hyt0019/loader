@@ -5,6 +5,7 @@
 """
 import importlib.util
 import io
+import json
 import sys
 import time
 import unittest
@@ -82,6 +83,25 @@ class ServerApiTests(unittest.TestCase):
         # 未选指标时严格执行不生效
         loose = self.wait(self.client.post('/api/jobs', json={**job, 'bottom_metric': 'none'}).json()['id'])
         self.assertEqual(loose['result']['plan']['strict_stack'], '')
+
+    def test_job_with_gap_limits(self):
+        # 2 m 宽的柜子只放 1 m 宽的一排：侧壁方向留 1 m 空隙，按参考值检查
+        rows = [{**ROW, 'n': 2}]
+        job = {**JOB, 'container': [2.0, 2.0, 1.0], 'rows': rows,
+               'side_gap': 0.2, 'end_gap': 0.5, 'fill_rows': True}
+        done = self.wait(self.client.post('/api/jobs', json=job).json()['id'])
+        self.assertEqual(done['status'], 'done', done.get('error'))
+        gaps = done['result']['stats']['gaps']
+        self.assertEqual((gaps['side_limit'], gaps['end_limit']), (0.2, 0.5))
+        self.assertEqual((gaps['side_count'], gaps['side_max']), (2, 1.0))
+        plan = done['result']['plan']
+        self.assertEqual(plan['gap_limits'], [0.2, 0.5])
+        # 载入方案时按方案自带的参考值重新检查
+        imported = self.client.post('/api/plan/import', files={
+            'file': ('plan.json', io.BytesIO(json.dumps(plan).encode('utf-8')), 'application/json')}).json()
+        self.assertEqual(imported['result']['stats']['gaps'], gaps)
+        # 参考值不能为负
+        self.assertEqual(self.client.post('/api/jobs', json={**job, 'side_gap': -1}).status_code, 422)
 
     def test_cancel_stops_job(self):
         job_id = self.client.post('/api/jobs', json={**JOB, 'mode': 'enhanced'}).json()['id']

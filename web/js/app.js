@@ -18,6 +18,9 @@ const state = {
   workmode: 'auto',          // auto | manual
   metric: 'none',            // none | weight | volumetric（自动模式下的底层优先指标）
   strict: false,             // 严格执行底层优先指标：重 / 密度大的不压在轻 / 密度小的上面
+  gapSide: 0.15,             // 装载稳定性：侧壁方向（沿宽）空隙参考值，米；输入无效时为 null
+  gapEnd: 0.4,               // 两端方向（沿长）空隙参考值，米
+  fillRows: false,           // 凑满宽度（混合摆放）
   threshold: 100,
   calcmode: 'standard',      // standard | enhanced
   budget: 600,
@@ -45,7 +48,7 @@ function saveInputs() {
     try {
       localStorage.setItem(INPUT_KEY, JSON.stringify({
         workmode: state.workmode, metric: state.metric, strict: state.strict, threshold: state.threshold,
-        calcmode: state.calcmode, budget: state.budget, shipNo: state.shipNo,
+        gapSide: state.gapSide, gapEnd: state.gapEnd, fillRows: state.fillRows, calcmode: state.calcmode, budget: state.budget, shipNo: state.shipNo,
         container: state.container, rows: state.rows.map(stripRow), cargoFmt: state.cargoFmt,
       }));
     } catch { /* 隐私模式或存储已满：不影响使用 */ }
@@ -65,7 +68,8 @@ function restoreState() {
   try {
     const saved = JSON.parse(localStorage.getItem(INPUT_KEY) || 'null');
     if (saved) {
-      for (const key of ['workmode', 'metric', 'strict', 'threshold', 'calcmode', 'budget', 'shipNo', 'cargoFmt']) {
+      for (const key of ['workmode', 'metric', 'strict', 'gapSide', 'gapEnd', 'fillRows', 'threshold',
+        'calcmode', 'budget', 'shipNo', 'cargoFmt']) {
         if (saved[key] !== undefined) state[key] = saved[key];
       }
       if (Array.isArray(saved.container) && saved.container.length === 3) state.container = saved.container;
@@ -242,6 +246,9 @@ function renderParams() {
   $('#m-weight').checked = state.metric === 'weight';
   $('#m-vol').checked = state.metric === 'volumetric';
   $('#m-strict').checked = state.strict;
+  $('#gap-side').value = state.gapSide ?? '';
+  $('#gap-end').value = state.gapEnd ?? '';
+  $('#m-fill').checked = state.fillRows;
   $('#threshold').value = String(state.threshold);
   $('#budget').value = String(state.budget);
   $('#ship-no').value = state.shipNo;
@@ -257,6 +264,11 @@ function renderModeDependent() {
   $('#metric-manual').hidden = !manual;
   $('#metric-none-hint').hidden = state.metric !== 'none';
   renderStrictOption();
+  // 手动模式严格按优先级摆放，不做稳定性挑选，只在结果里做空隙检查
+  $('#stable-caption').textContent = manual
+    ? '手动模式按优先级摆放，不另挑方案；结果里仍按下面的参考值做空隙检查。'
+    : '全部装得下时，程序会多算一会儿，挑侧面空隙最小、最不容易倒塌的方案；装不下时仍以多装为先。';
+  $('#fill-opt').hidden = manual;
   $('#cargo-table').classList.toggle('show-prio', manual);
   $('#cargo-caption').textContent = manual
     ? '直接在下表修改数值；勾选「禁止倒放」的货物不会被倒置摆放，勾选「不可压」的货物顶上不放其他货物；「优先级」数值越大越优先放到底层。每行最右侧可删除该行。'
@@ -306,6 +318,14 @@ function bindParams() {
     state.strict = e.target.checked;
     renderEstimate(); saveInputs();
   });
+  for (const [sel, key] of [['#gap-side', 'gapSide'], ['#gap-end', 'gapEnd']]) {
+    $(sel).addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      state[key] = e.target.value !== '' && Number.isFinite(v) && v >= 0 ? v : null;
+      saveInputs();
+    });
+  }
+  $('#m-fill').addEventListener('change', (e) => { state.fillRows = e.target.checked; saveInputs(); });
   $('#threshold').addEventListener('input', (e) => {
     const v = Number(e.target.value);
     state.threshold = Number.isFinite(v) && e.target.value !== '' ? v : 0;
@@ -405,6 +425,10 @@ async function startCompute() {
     setMsg('#compute-msg', '货物清单为空或没有有效行，请至少填写一行有效货物。');
     return;
   }
+  if (state.gapSide === null || state.gapEnd === null) {
+    setMsg('#compute-msg', '请填写有效的空隙参考值（大于等于 0 的米数）。');
+    return;
+  }
   const body = {
     container: state.container.map(Number),
     rows: state.rows.map(stripRow),
@@ -414,6 +438,9 @@ async function startCompute() {
     bottom_metric: state.workmode === 'manual' ? 'manual' : state.metric,
     strict_stack: strictActive(),
     threshold: state.threshold,
+    side_gap: state.gapSide,
+    end_gap: state.gapEnd,
+    fill_rows: state.workmode === 'auto' && state.fillRows,
   };
   setComputing(true);
   renderJob({ status: 'queued', mode: body.mode, budget: body.budget, position: 0 });
@@ -488,7 +515,7 @@ function renderJob(snap) {
   const elapsed = snap.elapsed || 0;
   $('#calc-text').textContent = '正在计算最优装箱方案…';
   if (snap.mode === 'enhanced') {
-    $('#calc-sub').textContent = `已搜索 ${Math.round(elapsed)} 秒 / 上限 ${Math.round(snap.budget)} 秒（找到全部装入的方案会提前结束）`;
+    $('#calc-sub').textContent = `已搜索 ${Math.round(elapsed)} 秒 / 上限 ${Math.round(snap.budget)} 秒（全部装入后再挑最稳的方案，会提前结束）`;
     bar.classList.remove('indeterminate');
     bar.style.width = `${Math.min(100, (elapsed / snap.budget) * 100)}%`;
   } else {
@@ -619,7 +646,25 @@ function renderOverview() {
     alerts.push(`<div class="alert warn">未能全部装入：${escapeHtml(why)}</div>`);
   }
   if (note) alerts.push(`<div class="alert info">${escapeHtml(note)}</div>`);
+  const gapText = gapCheckText(stats.gaps);
+  if (gapText) alerts.push(`<div class="alert ${gapText.ok ? 'ok' : 'info'}">${escapeHtml(gapText.text)}</div>`);
   $('#result-alerts').innerHTML = alerts.join('');
+}
+
+/** 空隙检查的一行说明；旧结果没有检查数据时返回 null。 */
+function gapCheckText(gaps) {
+  if (!gaps) return null;
+  const part = (name, label) => {
+    const limit = g(gaps[`${name}_limit`]);
+    const count = gaps[`${name}_count`];
+    return count
+      ? `${label} ${count} 件货物侧面空隙超过 ${limit} m（最大 ${fixed(gaps[`${name}_max`], 2)} m）`
+      : `${label}全部不超过 ${limit} m`;
+  };
+  const ok = !gaps.side_count && !gaps.end_count;
+  const text = `空隙检查：${part('side', '侧壁方向')}；${part('end', '两端方向')}。`
+    + (ok ? '' : '超出的地方建议用气袋或垫木填实。');
+  return { ok, text };
 }
 
 function renderLegend(cats) {

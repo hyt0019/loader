@@ -27,7 +27,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from packer_pro import MM, to_mm
 from planner_core import (CARGO_TYPES, CONTAINER_PRESETS, SAMPLE_CARGO, SAMPLE_CONTAINER,
                           TYPE_LABELS, build_cargo_txt, build_cargo_xlsx, build_excel_bytes,
-                          build_json_bytes, load_plan_into_packer, load_saved_plan,
+                          build_json_bytes, gap_stats, load_plan_into_packer, load_saved_plan,
                           parse_cargo_xlsx, parse_txt, saved_plan_form_data)
 from server.jobs import JobManager, JobRejected
 
@@ -138,6 +138,10 @@ class JobRequest(CargoList):
     bottom_metric: Literal['none', 'weight', 'volumetric', 'manual'] = 'none'
     strict_stack: bool = False  # 严格执行底层优先指标（仅按重量 / 按密度时生效）
     threshold: float = Field(100.0, ge=0, le=1_000_000)
+    # 装载稳定性：侧壁方向 / 两端方向的空隙参考值（米）与「凑满宽度」开关
+    side_gap: float = Field(0.15, ge=0, le=100)
+    end_gap: float = Field(0.4, ge=0, le=100)
+    fill_rows: bool = False
 
 
 class PlanExport(BaseModel):
@@ -198,6 +202,7 @@ def _plan_stats(packer, client_stats=None):
         'utilization': used / packer.container_volume if packer.container_volume else 0.0,
         'evaluations': client_stats.get('evaluations', ''),
         'seconds': client_stats.get('seconds', ''),
+        'gaps': gap_stats(packer),  # 按方案自带的空隙参考值重新检查
     }
 
 
@@ -242,6 +247,8 @@ async def create_job(req: JobRequest, request: Request):
         'bottom_metric': req.bottom_metric,
         'strict_stack': req.strict_stack and req.bottom_metric in ('weight', 'volumetric'),
         'threshold': req.threshold,
+        'gap_limits': [req.side_gap, req.end_gap],
+        'fill_rows': req.fill_rows,
     }
     client = request.client.host if request.client else 'unknown'
     try:

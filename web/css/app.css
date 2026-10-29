@@ -201,6 +201,11 @@ input.invalid { border-color: #D9897F; background: #FFF8F7; }
 .strict-opt { margin: 4px 0 8px 6px; padding-left: 12px; border-left: 2px solid var(--accent-line); }
 .strict-opt .switch { margin-bottom: 4px; }
 .strict-opt .caption.tight { margin: 0 0 2px 44px; }
+.stable-block { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--border); }
+.gap-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+.gap-fields .field { margin-bottom: 8px; }
+.fill-opt .switch { margin-bottom: 4px; }
+.fill-opt .caption.tight { margin: 0 0 2px 44px; }
 
 .segmented { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; gap: 3px;
   background: #E9EAE6; border-radius: 9px; margin-bottom: 8px; }

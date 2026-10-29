@@ -19,6 +19,11 @@ Fanslau & Bortfeldt (2010) CLTRS、Zhu & Lim (2012) ID-GLA、Araya & Riff (2014)
 「不可压」的货物顶上不能放任何货物；比较值（重量或密度）不为 None 时，
 上层货物的比较值不得大于它直接压着的任何一件货物。比较值为 None 的货物不参与比较。
 
+装载稳定性（可选）：货物全部装得下时，继续搜索并取侧面空隙最小的方案——每件货物的侧面
+前方空出多远才碰到别的货物或柜壁，侧壁方向（沿宽）与两端方向（沿长）各有一个参考值，
+超出部分的侧面面积越小越稳。「凑满宽度」时额外生成少排几排、让剩下的宽度 / 长度
+恰好能被剩余货物拼满的块。
+
 块的内部表示：
   comps  = ((dx, dy, dz, a, b, c, nx, ny, nz, kind), ...)  相对块原点的若干简单子块
   counts = ((kind, 件数), ...)
@@ -27,6 +32,8 @@ Fanslau & Bortfeldt (2010) CLTRS、Zhu & Lim (2012) ID-GLA、Araya & Riff (2014)
 import time
 from bisect import bisect_left, bisect_right
 from operator import itemgetter
+
+import numpy as np
 
 # 填充顺序：先沿哪个轴排满（0=长 x，1=宽 y，2=高 z），得到不同形状的简单块
 _FILL_ORDERS = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
@@ -125,6 +132,161 @@ def _overlap(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
 
 
 # --------------------------------------------------------------------------- #
+#                           侧面空隙（装载稳定性）                              #
+# --------------------------------------------------------------------------- #
+SLOT_IGNORE = 100           # 垂直于测量方向比这还窄的缝（mm）货物挤不进去，不算空隙
+GAP_GRID_CELLS = 2_000_000  # 压缩网格的格数上限；超过时把坐标取整到更粗的精度
+
+
+def _free_runs(occ, sizes, axis, reverse=False):
+    """沿 axis 正向（reverse=True 时反向）：从每一格起到第一个有货的格（或柜壁）的空隙长度，有货的格为 0。"""
+    occ = np.moveaxis(occ, axis, 0)
+    runs = np.zeros(occ.shape, dtype=np.int32)
+    run = np.zeros(occ.shape[1:], dtype=np.int32)
+    order = range(occ.shape[0]) if reverse else range(occ.shape[0] - 1, -1, -1)
+    for i in order:
+        run = np.where(occ[i], 0, run + sizes[i])
+        runs[i] = run
+    return np.moveaxis(runs, 0, axis)
+
+
+class _GapField:
+    """按货物边界压缩的占用网格，以及沿长 / 宽两个方向、四个朝向的空隙长度。
+
+    boxes: [(x, y, z, l, w, h), ...]（mm）。垂直于测量方向窄于 SLOT_IGNORE 的缝先视为填满。
+    gaps[(axis, sign)][i, j, k] = 从格 (i, j, k) 起沿该朝向到货物或柜壁的空隙长度。
+    """
+
+    def __init__(self, container, boxes):
+        L, W, H = (int(v) for v in container)
+        step = 1
+        while True:
+            axes = [self._coords(boxes, axis, size, step) for axis, size in enumerate((L, W, H))]
+            if (len(axes[0]) - 1) * (len(axes[1]) - 1) * (len(axes[2]) - 1) <= GAP_GRID_CELLS:
+                break
+            step *= 2  # 件数极多时降低精度，控制内存与耗时
+        self.coords = axes
+        self.sizes = [np.diff(c).astype(np.int32) for c in axes]
+        occ = np.zeros(tuple(len(c) - 1 for c in axes), dtype=bool)
+        self.cells = []
+        for box in boxes:
+            span = []
+            for axis in range(3):
+                lo = int(np.searchsorted(axes[axis], self._snap(box[axis], step)))
+                hi = int(np.searchsorted(axes[axis], self._snap(box[axis] + box[axis + 3], step)))
+                span.append((lo, max(hi, lo + 1)))
+            (i1, i2), (j1, j2), (k1, k2) = span
+            occ[i1:i2, j1:j2, k1:k2] = True
+            self.cells.append((i1, i2, j1, j2, k1, k2))
+        self.occ = occ
+        dx, dy = self.sizes[0], self.sizes[1]
+        self.gaps = {}
+        for axis, other, d_other in ((0, 1, dy), (1, 0, dx)):
+            # 沿另一水平方向测得的整段空隙宽度 < SLOT_IGNORE：窄缝，按填满处理
+            width = _free_runs(occ, d_other, other) + _free_runs(occ, d_other, other, reverse=True)
+            shape = [1, 1, 1]
+            shape[other] = -1
+            width -= np.where(occ, 0, d_other.reshape(shape))  # 正反两段都含本格，减去一次
+            closed = occ | (width < SLOT_IGNORE)  # 有货的格宽度为 0，本来就算占用
+            del width
+            self.gaps[(axis, 1)] = _free_runs(closed, self.sizes[axis], axis)
+            self.gaps[(axis, -1)] = _free_runs(closed, self.sizes[axis], axis, reverse=True)
+
+    @staticmethod
+    def _snap(value, step):
+        return int(value) if step == 1 else int(round(value / step)) * step
+
+    @classmethod
+    def _coords(cls, boxes, axis, size, step):
+        values = {0, size}
+        for box in boxes:
+            values.add(cls._snap(box[axis], step))
+            values.add(cls._snap(box[axis] + box[axis + 3], step))
+        return np.array(sorted(v for v in values if 0 <= v <= size), dtype=np.int64)
+
+    def exposed_area(self, axis, limit):
+        """沿 axis（0 = 两端方向，1 = 侧壁方向）前方空隙超过 limit 的货物侧面总面积（mm²）。"""
+        occ = self.occ
+        n = occ.shape[axis]
+        if n < 2:
+            return 0
+        # 侧面上每一格的面积 = 另一水平方向的尺寸 × 高度
+        shape = [1, 1, 1]
+        shape[1 - axis] = -1
+        cell_area = self.sizes[1 - axis].astype(np.int64).reshape(shape) * self.sizes[2].astype(np.int64)
+        lower, upper = np.take(occ, range(n - 1), axis=axis), np.take(occ, range(1, n), axis=axis)
+        total = 0
+        for sign in (1, -1):
+            gap = self.gaps[(axis, sign)]
+            if sign == 1:  # 货物在前一格、前方（+axis）一格是空的
+                face, ahead = lower & ~upper, np.take(gap, range(1, n), axis=axis)
+            else:
+                face, ahead = upper & ~lower, np.take(gap, range(n - 1), axis=axis)
+            total += int((cell_area * (face & (ahead > limit))).sum())
+        return total
+
+    def face_gaps(self, index, axis, sign):
+        """第 index 件货物在 axis / sign 朝向的侧面：(每格面积, 每格前方空隙)；贴柜壁时返回 None。"""
+        i1, i2, j1, j2, k1, k2 = self.cells[index]
+        gap = self.gaps[(axis, sign)]
+        dz = self.sizes[2][k1:k2]
+        if axis == 0:
+            i = i2 if sign == 1 else i1 - 1
+            if not 0 <= i < gap.shape[0]:
+                return None
+            ahead = gap[i, j1:j2, k1:k2]
+            area = self.sizes[1][j1:j2, None].astype(np.int64) * dz[None, :]
+        else:
+            j = j2 if sign == 1 else j1 - 1
+            if not 0 <= j < gap.shape[1]:
+                return None
+            ahead = gap[i1:i2, j, k1:k2]
+            area = self.sizes[0][i1:i2, None].astype(np.int64) * dz[None, :]
+        return area.ravel(), ahead.ravel()
+
+
+def gap_exposure(container, boxes, side_limit, end_limit):
+    """侧面悬空面积（mm²）：侧壁方向空隙 > side_limit、两端方向空隙 > end_limit 的货物侧面面积之和。
+
+    用于比较同样全部装入的方案哪个更稳，越小越好。boxes 可以是逐件货物，也可以是整块。
+    """
+    if not boxes:
+        return 0
+    field = _GapField(container, boxes)
+    return field.exposed_area(1, side_limit) + field.exposed_area(0, end_limit)
+
+
+def gap_report(container, boxes, side_limit, end_limit):
+    """空隙检查（给用户看）：两个方向各有多少件货物的侧面空隙超过参考值、最大空隙多少。
+
+    一件货物某个侧面一半以上的面积前方空隙超过参考值，才算该件超出；空隙取该侧面
+    各处空隙按面积的中位数。返回 {side_count, side_max, end_count, end_max}（长度为 mm）。
+    """
+    report = {'side_count': 0, 'side_max': 0, 'end_count': 0, 'end_max': 0}
+    if not boxes:
+        return report
+    field = _GapField(container, boxes)
+    for axis, limit, name in ((1, side_limit, 'side'), (0, end_limit, 'end')):
+        for index in range(len(boxes)):
+            worst = None
+            for sign in (1, -1):
+                face = field.face_gaps(index, axis, sign)
+                if face is None:
+                    continue
+                area, ahead = face
+                total = int(area.sum())
+                if not total or int(area[ahead > limit].sum()) * 2 <= total:
+                    continue
+                order = np.argsort(ahead, kind='stable')
+                median = int(ahead[order][np.searchsorted(np.cumsum(area[order]), total / 2)])
+                worst = median if worst is None else max(worst, median)
+            if worst is not None:
+                report[f'{name}_count'] += 1
+                report[f'{name}_max'] = max(report[f'{name}_max'], worst)
+    return report
+
+
+# --------------------------------------------------------------------------- #
 #                              块构建搜索                                      #
 # --------------------------------------------------------------------------- #
 class _State:
@@ -163,18 +325,26 @@ class BlockSearch:
     rank_first: 启用叠放规则时，候选块先按叠放次序（重 / 密度大的优先）再按评分排序，
                 让需要压在下面的货物先占底层。它常能多装件数，但不一定多装体积，
                 因此作为额外候选与默认排序比较，取更优者。
+    gaps: (侧壁方向, 两端方向) 空隙参考值（mm）。给出时，全部装入的方案再按侧面悬空面积
+          比较（越小越好），束搜索在找到全部装入的方案后继续搜索，直到预算用完或没有悬空。
+    fill_rows: 「凑满宽度」：每个块额外考虑少排几排、使剩下的宽度 / 长度恰好能被剩余货物
+               拼满的排法（如 5 排 270 + 5 排 200 = 2350）。
     """
 
     MIN_FILL = 0.995     # 组合块外包长方体的最低填充率（BR 测试集上 0.995 优于 0.98）
     SEED_MAX = 4         # 组合块种子：每类最多几件排成一行 / 一列 / 一叠
     GENERAL_ROUNDS = 2   # 组合轮数（每轮把两个块拼成一个）
     MAX_GENERAL = 500    # 组合块池上限：块池越大，每步扫描越慢、搜索次数越少
+    FILL_SLACK = 20      # 「凑满宽度」的排法拼完后最多留下的缝（mm）
 
     def __init__(self, container, kinds, general=False, max_general=None, stack=None,
-                 rank_first=False):
+                 rank_first=False, gaps=None, fill_rows=False):
         self.L, self.W, self.H = (int(v) for v in container)
         self.stack = list(stack) if stack is not None else None
         self.ranks = [stack_rank(attr) for attr in self.stack] if rank_first and stack is not None else None
+        self.gaps = tuple(int(v) for v in gaps) if gaps is not None else None
+        self.fill_rows = fill_rows
+        self._reach = {}
         self.orients = [tuple(sorted(set(o))) for o, _ in kinds]
         self.counts = tuple(int(n) for _, n in kinds)
         self.volumes = [o[0][0] * o[0][1] * o[0][2] if o else 0 for o in self.orients]
@@ -340,6 +510,97 @@ class BlockSearch:
     def _copy_marks(marks):
         return None if marks is None else (dict(marks[0]), dict(marks[1]))
 
+    # ---------------- 凑满宽度 ---------------- #
+    def _fill_context(self, axis, remaining):
+        """沿 axis 的「凑满」信息：(能拼出的长度位图, 各类最小尺寸升序, 对应的剩余体积累计)。
+
+        位图第 n 位为 1 表示剩余货物沿 axis 的尺寸能恰好拼出 n mm（每种尺寸可重复使用）。
+        """
+        live = tuple(k for k, r in enumerate(remaining) if r)
+        key = (axis, live)
+        reach = self._reach.get(key)
+        if reach is None:
+            limit = self.L if axis == 0 else self.W
+            mask = (1 << (limit + 1)) - 1
+            reach = 1
+            for d in sorted({o[axis] for k in live for o in self.orients[k]}):
+                for _ in range(limit // d):
+                    grown = reach | ((reach << d) & mask)
+                    if grown == reach:
+                        break
+                    reach = grown
+            self._reach[key] = reach
+        sizes = sorted((min(o[axis] for o in self.orients[k]), remaining[k] * self.volumes[k]) for k in live)
+        dims, cumulative, total = [], [0], 0
+        for d, volume in sizes:
+            total += volume
+            dims.append(d)
+            cumulative.append(total)
+        return reach, dims, cumulative
+
+    @staticmethod
+    def _leftover(reach, length):
+        """长度 length 用剩余货物拼到最满后还剩的缝（mm）。"""
+        if length <= 0:
+            return 0
+        return length - ((reach & ((1 << (length + 1)) - 1)).bit_length() - 1)
+
+    def _slab_waste(self, axis, length, face, fill, kind, count):
+        """块沿 axis 方向剩下宽 length、截面积 face 的一条缝：拼不满的部分，加上能塞进去的
+        剩余货物（不含本块用掉的）总体积也填不满的部分，都算浪费。"""
+        if length <= 0:
+            return 0
+        reach, dims, cumulative = fill[axis]
+        slab = length * face
+        usable = (length - self._leftover(reach, length)) * face
+        fits = cumulative[bisect_right(dims, length)]
+        if min(o[axis] for o in self.orients[kind]) <= length:
+            fits -= count * self.volumes[kind]
+        return slab - min(usable, max(fits, 0))
+
+    def _fill_shapes(self, caps, dims, sizes, count, fill):
+        """沿长 / 宽排满后剩下的缝拼不满时，找最多的排数 m，使剩下的长度能被剩余货物拼满。"""
+        out = set()
+        for axis in (0, 1):
+            d, size, cap = dims[axis], sizes[axis], caps[axis]
+            reach = fill[axis][0]
+            if self._leftover(reach, size - cap * d) <= self.FILL_SLACK:
+                continue
+            for m in range(cap - 1, 0, -1):
+                if self._leftover(reach, size - m * d) <= self.FILL_SLACK:
+                    other = 1 - axis
+                    n = list(caps)
+                    n[axis] = m
+                    n[other] = min(caps[other], max(1, count // (m * caps[2])))
+                    n[2] = min(caps[2], count // (m * n[other]))
+                    if n[2]:
+                        out.add(tuple(n))
+                    break
+        return out
+
+    # ---------------- 装载稳定性 ---------------- #
+    def boxes_of(self, state):
+        """方案中每个简单子块的外包长方体 (x, y, z, l, w, h)。"""
+        out = []
+        for x, y, z, comps in state.placements():
+            for dx, dy, dz, a, b, c, nx, ny, nz, _ in comps:
+                out.append((x + dx, y + dy, z + dz, nx * a, ny * b, nz * c))
+        return out
+
+    def exposure(self, state):
+        """方案的侧面悬空面积（mm²），见 gap_exposure。"""
+        return gap_exposure((self.L, self.W, self.H), self.boxes_of(state), *self.gaps)
+
+    def _rank(self, state):
+        """方案优劣：装载体积、件数；全部装入且启用 gaps 时再比侧面悬空面积（越小越好）。"""
+        if self.gaps is None or state.volume < self.total_volume:
+            return (state.volume, state.count, 0)
+        return (state.volume, state.count, -self.exposure(state))
+
+    def _settled(self, key):
+        """已全部装入，且（启用 gaps 时）没有悬空的侧面：无需继续搜索。"""
+        return key[0] >= self.total_volume and key[2] == 0
+
     # ---------------- 基本操作 ---------------- #
     def root(self):
         spaces = [(0, 0, 0, self.L, self.W, self.H)] if min(self.L, self.W, self.H) > 0 else []
@@ -395,6 +656,9 @@ class BlockSearch:
         sx, sy, sz = x2 - x1, y2 - y1, z2 - z1
         mnx, mny, mnz = mins
         out = []
+        reach = None
+        if self.fill_rows:
+            reach = (self._fill_context(0, remaining), self._fill_context(1, remaining))
         for k, r in enumerate(remaining):
             if not r:
                 continue
@@ -413,16 +677,23 @@ class BlockSearch:
                         n[second] = min(caps[second], r // n[first])
                         n[third] = min(caps[third], r // (n[first] * n[second]))
                         shapes.add((n[0], n[1], n[2]))
+                if reach is not None:
+                    shapes = set(shapes) | self._fill_shapes(caps, (a, b), (sx, sy), r, reach)
                 for nx, ny, nz in shapes:
                     bx, by, bz = nx * a, ny * b, nz * c
                     count = nx * ny * nz
                     volume = count * unit
                     waste = 0
                     rx, ry, rz = sx - bx, sy - by, sz - bz
-                    if 0 < rx < mnx:
-                        waste += rx * by * bz
-                    if 0 < ry < mny:
-                        waste += bx * ry * bz
+                    if reach is not None:
+                        # 凑满宽度：长 / 宽方向剩下的缝按「实际能塞进去多少货」估算浪费
+                        waste += self._slab_waste(0, rx, by * bz, reach, k, count)
+                        waste += self._slab_waste(1, ry, bx * bz, reach, k, count)
+                    else:
+                        if 0 < rx < mnx:
+                            waste += rx * by * bz
+                        if 0 < ry < mny:
+                            waste += bx * ry * bz
                     if 0 < rz < mnz:
                         waste += bx * by * rz
                     out.append((volume - waste, volume, (k, a, b, c, nx, ny, nz), bx, by, bz,
@@ -624,25 +895,32 @@ class BlockSearch:
     def greedy(self):
         return self.complete(self.root())
 
-    def beam_search(self, deadline=None, best=None, max_evaluations=None):
+    def beam_search(self, deadline=None, best=None, max_evaluations=None, min_evaluations=0):
         """束搜索：每层每个方案展开若干块，子方案以贪心补全后的体积排序保留前 w 个。
 
         束宽 w 逐轮加倍，直到 deadline 或贪心补全次数达到 max_evaluations（二者至少给一个；
-        只给次数上限时结果完全可复现）；全部装入时提前结束。若某轮束宽并未截断任何
-        子方案，说明加宽无效，改为增加每个方案展开的块数；两者都未起限制作用时，
-        搜索已经穷尽，直接结束。
+        只给次数上限时结果完全可复现）；min_evaluations 次以内不看 deadline。全部装入时
+        提前结束；启用 gaps 时改为全部装入且没有悬空侧面才提前结束，其间全部装入的方案
+        按悬空面积排序。若某轮束宽并未截断任何子方案，说明加宽无效，改为增加每个方案
+        展开的块数；两者都未起限制作用时，搜索已经穷尽，直接结束。
         返回 (最好的完整方案, 已完成的最大束宽)。
         """
         if best is None:
             best = self.greedy()
+        best_key = self._rank(best)
         limit = None if max_evaluations is None else self.evaluations + max_evaluations
+        floor = self.evaluations + min_evaluations
+
+        def cutoff():
+            return deadline if self.evaluations >= floor else None
 
         def out_of_budget():
-            return ((deadline is not None and time.time() >= deadline)
+            stop = cutoff()
+            return ((stop is not None and time.time() >= stop)
                     or (limit is not None and self.evaluations >= limit))
 
         width, branch, finished = 1, 2, 0
-        while not out_of_budget() and best.volume < self.total_volume:
+        while not out_of_budget() and not self._settled(best_key):
             beam = [self.root()]
             truncated = branched = False
             while beam and not out_of_budget():
@@ -652,16 +930,16 @@ class BlockSearch:
                     if len(children) >= branch:
                         branched = True
                     for child in children:
-                        final = self.complete(child, deadline)
-                        if final.volume > best.volume or (
-                                final.volume == best.volume and final.count > best.count):
-                            best = final
-                        scored.append((final.volume, final.count, child))
-                        if out_of_budget() or best.volume >= self.total_volume:
+                        final = self.complete(child, cutoff())
+                        key = self._rank(final)
+                        if key > best_key:
+                            best, best_key = final, key
+                        scored.append((key, child))
+                        if out_of_budget() or self._settled(best_key):
                             return best, finished
-                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                scored.sort(key=itemgetter(0), reverse=True)
                 beam, seen = [], set()
-                for _, _, child in scored:
+                for _, child in scored:
                     signature = (tuple(child.remaining), child.volume, len(child.spaces))
                     if signature in seen:
                         continue

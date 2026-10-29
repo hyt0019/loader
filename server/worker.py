@@ -18,10 +18,12 @@ def compute_plan(params):
     bottom_metric = params['bottom_metric']
     strict_stack = bool(params.get('strict_stack'))
     threshold = params['threshold']
+    gap_limits = tuple(to_mm(value) for value in params.get('gap_limits') or (0.15, 0.4))
     packer, fits, msg, stats = run_packing(
         container, boxes, threshold, mode, params['budget'],
         no_flip=no_flip, priority=priority, bottom_metric=bottom_metric,
-        descriptions=descriptions, no_stack=no_stack, strict_stack=strict_stack)
+        descriptions=descriptions, no_stack=no_stack, strict_stack=strict_stack,
+        gap_limits=gap_limits, fill_rows=bool(params.get('fill_rows')))
     note = None
     # 约束导致装不满时，对照无约束方案并提示代价
     labels = constraint_labels(no_flip, bottom_metric, no_stack, strict_stack)

@@ -10,7 +10,7 @@ import re
 
 import numpy as np
 
-from packer_pro import ContainerPacker, MM, to_mm, to_int, to_float
+from packer_pro import DEFAULT_GAP_LIMITS, ContainerPacker, MM, to_mm, to_int, to_float
 
 
 # --------------------------------------------------------------------------- #
@@ -340,11 +340,13 @@ def build_cargo_xlsx(container_mm, rows, ship_no=''):
 # --------------------------------------------------------------------------- #
 def run_packing(container, boxes, threshold, mode, budget,
                 no_flip=None, priority=None, bottom_metric='none', descriptions=None,
-                no_stack=None, strict_stack=False):
+                no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False):
+    """装箱计算。gap_limits=(侧壁, 两端) mm 时：全部装得下的情况下挑侧面空隙最小的方案，
+    并在 stats['gaps'] 中给出空隙检查结果；fill_rows 为「凑满宽度」开关。"""
     packer = ContainerPacker(container, boxes, threshold, no_flip=no_flip,
                              priority=priority, bottom_metric=bottom_metric,
                              descriptions=descriptions, no_stack=no_stack,
-                             strict_stack=strict_stack)
+                             strict_stack=strict_stack, gap_limits=gap_limits, fill_rows=fill_rows)
     if mode == "enhanced":
         fits, msg, stats = packer.pack_enhanced(time_budget=budget, verbose=False)
     else:
@@ -355,7 +357,28 @@ def run_packing(container, boxes, threshold, mode, budget,
             'utilization': used / packer.container_volume if packer.container_volume else 0.0,
             'evaluations': 1, 'seconds': 0.0, 'optimal_full': fits,
         }
+    if gap_limits:
+        stats['gaps'] = gap_stats(packer)
     return packer, fits, msg, stats
+
+
+def gap_stats(packer):
+    """方案的侧面空隙检查（长度为米），供网页与 Excel 显示；参考值取方案自带的，没有时用默认值。"""
+    report = packer.gap_check()
+    return {
+        'side_limit': report['side_limit'] / MM, 'end_limit': report['end_limit'] / MM,
+        'side_count': report['side_count'], 'side_max': report['side_max'] / MM,
+        'end_count': report['end_count'], 'end_max': report['end_max'] / MM,
+    }
+
+
+def gap_check_text(gaps, side):
+    """空隙检查的一句话：「全部不超过 0.15 m」或「3 件超过 0.15 m（最大 0.19 m）」。"""
+    name = 'side' if side else 'end'
+    limit, count, largest = gaps[f'{name}_limit'], gaps[f'{name}_count'], gaps[f'{name}_max']
+    if not count:
+        return f'全部不超过 {limit:g} m'
+    return f'{count} 件超过 {limit:g} m（最大 {largest:.2f} m）'
 
 
 def constraint_labels(no_flip=None, bottom_metric='none', no_stack=None, strict_stack=False):
@@ -446,10 +469,11 @@ def build_excel_bytes(packer, stats, ship_no=''):
     cats = build_category_summary(packer)
     used_vol = sum(l * w * h for _, _, _, l, w, h in packer.packing_plan) / 1e9
     total_weight = sum(info['weight'] for info in packer.box_colors)
+    gaps = stats.get('gaps') or gap_stats(packer)
     summary = pd.DataFrame({
         '项目': ['发货单号', '集装箱(长×宽×高 m)', '集装箱容积(m³)', '装入件数', '货物总件数', '未装件数',
                  '空间利用率', '已装货物体积(m³)', '已装货物总重(kg)', '叠放规则',
-                 '搜索评估次数', '搜索用时(s)'],
+                 '侧壁方向空隙', '两端方向空隙', '搜索评估次数', '搜索用时(s)'],
         '数值': [
             ship_no or '—',
             f"{packer.container[0] / MM:g} × {packer.container[1] / MM:g} × {packer.container[2] / MM:g}",
@@ -458,6 +482,7 @@ def build_excel_bytes(packer, stats, ship_no=''):
             f"{stats['utilization'] * 100:.1f}%",
             round(used_vol, 3), round(total_weight, 1),
             stack_rule_label(strict_metric(packer)),
+            gap_check_text(gaps, side=True), gap_check_text(gaps, side=False),
             stats.get('evaluations', ''), stats.get('seconds', ''),
         ],
     })
@@ -488,6 +513,8 @@ def build_json_bytes(packer, ship_no=''):
         'container': [c / MM for c in packer.container],
         # 第 10 列为「不可压」；strict_stack 记录严格执行的底层优先指标（空字符串 = 未启用）
         'strict_stack': strict_metric(packer),
+        # 计算时用的空隙参考值（侧壁方向, 两端方向，米），载入方案时按它做空隙检查
+        'gap_limits': [v / MM for v in (packer.gap_limits or DEFAULT_GAP_LIMITS)],
         'boxes': [[l / MM, w / MM, h / MM, n, weight, t,
                    packer.descriptions.get(i, ''),
                    bool(packer.no_flip.get(i, False)),
@@ -499,6 +526,23 @@ def build_json_bytes(packer, ship_no=''):
             for pos, info in zip(packer.packing_plan, packer.box_colors)],
     }
     return json.dumps(data, indent=4, ensure_ascii=False).encode('utf-8')
+
+
+def _gap_limit_from_text(text):
+    """从 Excel 汇总的空隙检查说明（见 gap_check_text）中取回参考值（mm）；无法识别时返回 None。"""
+    match = re.search(r'超过\s*([0-9]+(?:\.[0-9]+)?)\s*m', str(text or ''))
+    return int(round(float(match.group(1)) * MM)) if match else None
+
+
+def _plan_gap_limits(plan):
+    """方案 JSON 中的空隙参考值（mm）；旧方案没有或数值无效时用默认值。"""
+    try:
+        side, end = (int(round(float(v) * MM)) for v in plan['gap_limits'])
+        if side >= 0 and end >= 0:
+            return side, end
+    except (KeyError, TypeError, ValueError):
+        pass
+    return DEFAULT_GAP_LIMITS
 
 
 def load_plan_into_packer(plan):
@@ -517,7 +561,8 @@ def load_plan_into_packer(plan):
     metric = metric if metric in STACK_RULE_LABELS else ''
     packer = ContainerPacker(container, boxes, no_flip=no_flip,
                              priority=priority, descriptions=descriptions, no_stack=no_stack,
-                             bottom_metric=metric or 'none', strict_stack=bool(metric))
+                             bottom_metric=metric or 'none', strict_stack=bool(metric),
+                             gap_limits=_plan_gap_limits(plan))
     packer.packing_plan = [
         (to_mm(it['position'][0]), to_mm(it['position'][1]), to_mm(it['position'][2]),
          to_mm(it['dimensions'][0]), to_mm(it['dimensions'][1]), to_mm(it['dimensions'][2]))
@@ -615,9 +660,12 @@ def load_plan_xlsx(file_like):
     priority = [item[7] for item in categories]
     no_stack = [item[8] for item in categories]
     metric = stack_rule_metric(summary.get('叠放规则'))
+    limits = [_gap_limit_from_text(summary.get(name)) for name in ('侧壁方向空隙', '两端方向空隙')]
+    gap_limits = tuple(limits) if None not in limits else DEFAULT_GAP_LIMITS
     packer = ContainerPacker(container, boxes, no_flip=no_flip,
                              priority=priority, descriptions=descriptions, no_stack=no_stack,
-                             bottom_metric=metric or 'none', strict_stack=bool(metric))
+                             bottom_metric=metric or 'none', strict_stack=bool(metric),
+                             gap_limits=gap_limits)
 
     detail_rows = _xlsx_table(
         wb['装箱清单'],

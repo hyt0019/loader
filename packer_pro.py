@@ -32,7 +32,11 @@ import hashlib
 import random
 import time
 
-from block_engine import FREE_STACK, BlockSearch, can_stack, center_supported, stack_rank
+from block_engine import (FREE_STACK, BlockSearch, can_stack, center_supported, gap_exposure, gap_report,
+                          stack_rank)
+
+# 侧面空隙参考值（mm）：侧壁方向（沿宽）、两端方向（沿长）
+DEFAULT_GAP_LIMITS = (150, 400)
 
 _plt = None
 
@@ -174,7 +178,7 @@ def _maxrects_pack(container_xy, rectangles, mode='compact'):
 class ContainerPacker:
     def __init__(self, container, boxes, weight_threshold=100,
                  no_flip=None, priority=None, bottom_metric='none', descriptions=None,
-                 no_stack=None, strict_stack=False):
+                 no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False):
         """三维装箱器。
 
         新增参数：
@@ -192,6 +196,11 @@ class ContainerPacker:
           no_stack:      每类货物是否「不可压」：顶上不能放任何货物。可为 list 或 dict{io: bool}。
           strict_stack:  严格执行底层优先指标（仅 'weight' / 'volumetric' 时生效）：上层货物的
                          重量或密度不得大于它直接压着的任何一件货物；未填重量的货物不参与比较。
+          gap_limits:    (侧壁方向, 两端方向) 空隙参考值（mm）。给出时，货物全部装得下的情况下
+                         继续搜索，取侧面空隙超出参考值的面积最小（最不易倒塌）的方案；
+                         装不下时不影响结果。手动模式不做此搜索。
+          fill_rows:     「凑满宽度」：上述搜索中额外允许少排几排、让其他货物或同一种货物换个
+                         方向补满宽度 / 长度（摆法更复杂）；仅在给出 gap_limits 时生效。
         """
         self.container = tuple(int(x) for x in container)
         self.boxes = [
@@ -210,6 +219,8 @@ class ContainerPacker:
         # 叠放属性 (比较值或 None, 不可压)；没有任何叠放限制时不做额外判断
         self.stack_attrs = {box[6]: self._stack_attr(box) for box in self.boxes}
         self.stack_rules = any(attr != FREE_STACK for attr in self.stack_attrs.values())
+        self.gap_limits = tuple(int(v) for v in gap_limits) if gap_limits else None
+        self.fill_rows = bool(fill_rows) and self.gap_limits is not None
         self.container_volume = self.container[0] * self.container[1] * self.container[2]
         self.total_units = sum(b[3] for b in self.boxes)
         self.cell = max(1, min(self.container) // 15) if self.container and min(self.container) else 1
@@ -1428,6 +1439,65 @@ class ContainerPacker:
             candidate = self._materialize_blocks(greedy.placements(), kinds)
         return candidate, {'evaluations': search.evaluations, 'beam_width': width}
 
+    # ---------------- 装载稳定性：全部装得下时取侧面空隙最小的方案 ---------------- #
+    # 标准版稳定性搜索的补全次数：按次数封顶，同样的输入结果完全一致
+    STABLE_EVALUATIONS = 2000
+    # 增强版稳定性搜索最多用时（秒）：时间预算的 10%，至少 10 秒，不超过此值
+    STABLE_MAX_SECONDS = 60.0
+
+    def _current_candidate(self):
+        """把当前已排好的方案包装成候选解格式 (件数, 体积, 底层得分, 方案, 编号信息)。"""
+        used = sum(l * w * h for _, _, _, l, w, h in self.packing_plan)
+        return (len(self.packing_plan), used, 0.0, list(self.packing_plan),
+                [dict(info) for info in self.box_colors])
+
+    def _stabilize(self, rank_first=False, deadline=None):
+        """当前方案已全部装入时，用块构建束搜索继续寻找侧面悬空面积更小的完整方案，
+        找到则替换当前方案。标准版（deadline=None）只做固定次数；增强版做满固定次数后
+        继续搜索到 deadline。「凑满宽度」时普通块与凑满排法各搜一遍（各占一半时间），
+        取最好的，因此打开开关不会比不打开更差。返回补全次数。
+        """
+        if self.gap_limits is None or len(self.packing_plan) < self.total_units:
+            return 0
+        best = self._current_candidate()  # 展开候选块会覆盖当前方案，最后按最好的恢复
+        best_exposure = gap_exposure(self.container, best[3], *self.gap_limits)
+        evaluations = 0
+        kinds = self._block_kinds()
+        stack = [self.stack_attrs[units[0]] for _, units in kinds] if self.stack_rules else None
+        variants = (False, True) if self.fill_rows else (False,)
+        for index, fill in enumerate(variants):
+            if best_exposure == 0:
+                break
+            stop = None
+            if deadline is not None:
+                now = time.time()
+                stop = now + max(0.0, deadline - now) / (len(variants) - index)
+            search = BlockSearch(self.container, [(o, len(u)) for o, u in kinds], stack=stack,
+                                 rank_first=rank_first, gaps=self.gap_limits, fill_rows=fill)
+            found, _ = search.beam_search(
+                stop, max_evaluations=None if stop is not None else self.STABLE_EVALUATIONS,
+                min_evaluations=self.STABLE_EVALUATIONS if stop is not None else 0)
+            evaluations += search.evaluations
+            if found.volume < search.total_volume:
+                continue
+            candidate = self._materialize_blocks(found.placements(), kinds)
+            if candidate is None or candidate[0] < self.total_units:
+                continue
+            exposure = gap_exposure(self.container, candidate[3], *self.gap_limits)
+            if exposure < best_exposure:
+                best, best_exposure = candidate, exposure
+        if evaluations:
+            self._restore_plan(best[3], best[4])
+        return evaluations
+
+    def gap_check(self, limits=None):
+        """当前方案的侧面空隙检查（给用户看），长度单位 mm：
+        {side_limit, end_limit, side_count, side_max, end_count, end_max}，见 gap_report。"""
+        side, end = limits or self.gap_limits or DEFAULT_GAP_LIMITS
+        report = gap_report(self.container, self.packing_plan, side, end)
+        report.update(side_limit=side, end_limit=end)
+        return report
+
     # ---------------- 单个策略的装箱 ---------------- #
     def _run_policy(self, ordered_types, orient_map, record=True):
         """按给定"类别顺序 + 每类朝向顺序"装箱。
@@ -1560,8 +1630,9 @@ class ContainerPacker:
     def pack(self):
         """标准版：块构建（贪心 + 短束搜索 + 组合块贪心）与原有逐箱策略取更优者。
 
-        依次尝试，任何一步已把货物全部装入就立即返回；都装不下时再运行原有的
+        依次尝试，任何一步已把货物全部装入就停止；都装不下时再运行原有的
         确定性逐箱策略（长宽两种朝向 × 多种排序）作为下界，取体积最大的方案。
+        全部装入且给出 gap_limits 时，再做固定次数的稳定性搜索（见 _stabilize）。
         全程不按时间截断，同样的输入每次结果相同。
         返回 (是否全部装入, 说明)。
         """
@@ -1569,6 +1640,7 @@ class ContainerPacker:
         if self.bottom_metric == 'manual':
             return self._pack_manual(total)  # 手动模式：严格按用户优先级摆放
         block = None
+        rank_first = False  # 得到 block 的块排序方式，稳定性搜索沿用
         variants = [{}, {'general': True}]
         if self.stack_rules:
             # 叠放规则下，再试「重 / 密度大的先占底层」的块排序，与默认排序取更优者
@@ -1580,6 +1652,7 @@ class ContainerPacker:
             if candidate is not None and (block is None
                                           or self._candidate_fit(candidate) > self._candidate_fit(block)):
                 block = candidate
+                rank_first = options.get('rank_first', False)
             if block is not None and block[0] == total:
                 break
         best_fit, best = None, None
@@ -1603,6 +1676,7 @@ class ContainerPacker:
         else:
             _, placed, used, sink = self._solve(best[0], best[1][0], best[1][1], record=True)
         if placed == total:
+            self._stabilize(rank_first=rank_first)
             return True, "成功"
         return False, (f"已尽最大努力装载：装入 {placed}/{total} 件，"
                        f"空间利用率 {used / self.container_volume * 100:.1f}%（其余货物放不下）")
@@ -1632,7 +1706,8 @@ class ContainerPacker:
                       population=24, verbose=True):
         """增强版：块构建束搜索为主，列模式、MaxRects 与遗传搜索为辅，保证不劣于标准版。
 
-        time_budget: 搜索时间上限（秒）；全部货物装入后会提前结束。
+        time_budget: 搜索时间上限（秒）；全部货物装入后会提前结束——给出 gap_limits 时，
+                     先再用一部分时间寻找侧面空隙最小的方案（见 _stabilize）。
         返回 (是否装入, 说明, 统计信息 dict)。
         """
         total = self.total_units
@@ -1700,6 +1775,11 @@ class ContainerPacker:
         if not complete() and time.time() - t0 < time_budget * 0.55:
             beam, beam_info = self._block_candidate(deadline=t0 + time_budget * 0.55)
             evals += beam_info.get('evaluations', 0)
+            consider_direct(beam, 'block_beam_search')
+        if not complete() and not beam_info:
+            # 预算很短、上一步来不及运行时，至少做与标准版相同次数的短束搜索，保证不劣于标准版
+            beam, info = self._block_candidate(max_evaluations=self.STANDARD_BEAM_EVALUATIONS)
+            evals += info.get('evaluations', 0)
             consider_direct(beam, 'block_beam_search')
 
         # --- 组合块贪心：放在简单块束搜索之后，不挤占它的时间份额。---
@@ -1823,6 +1903,11 @@ class ContainerPacker:
                        for _, _, _, length, width, height in self.packing_plan)
         else:
             _, placed, used, sink = self._solve(best[0], best[1][0], best[1][1], record=True)
+        if placed == total and self.gap_limits is not None:
+            # 已全部装入：再用一部分时间（至少与标准版相同的次数）寻找侧面空隙最小的方案
+            share = min(self.STABLE_MAX_SECONDS, max(10.0, time_budget * 0.1))
+            evals += self._stabilize(rank_first=(best_strategy or '').startswith('ranked'),
+                                     deadline=min(t0 + time_budget, time.time() + share))
         stats = {
             'placed': placed,
             'total': total,

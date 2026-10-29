@@ -69,6 +69,8 @@
           <li><strong>底层优先（软规则）</strong>：可选择让「重的」或「体积重(密度)大的」货物<strong>优先放到底层</strong>；这是偏好而非硬性限制，实在放不下时仍允许叠放。</li>
           <li><strong>严格执行（硬规则，可选）</strong>：选了底层优先指标后，可再打开「严格执行」：<strong>重 / 密度大的货物不会压在轻 / 密度小的货物上面</strong>（数值相同可以叠放）。未填重量的货物不参与比较。限制越多，能装下的件数可能越少，届时结果里会提示取消限制能多装多少件。</li>
           <li><strong>不可压（硬规则）</strong>：在货物清单里勾选「不可压」的货物，<strong>顶上不会放任何货物</strong>，适合带仪表、怕压的设备。</li>
+          <li><strong>装载稳定性（自动）</strong>：货物全部装得下时，程序会多算一会儿，挑<strong>货物侧面空隙最小、路上最不容易倒塌</strong>的方案：侧壁方向（沿宽）空隙尽量不超过 0.15 m，两端方向（沿长）尽量不超过 0.4 m，这两个参考值可以自己改。结果里会做空隙检查，超出的地方建议用气袋或垫木填实。装不下时仍以多装为先。</li>
+          <li><strong>凑满宽度（可选）</strong>：打开后允许把一排拆开，让别的货或同一种货换个方向把宽度、长度补满，空隙更小、更稳；代价是摆法更复杂，装柜时要照着图摆。默认关闭。</li>
           <li><strong>禁止倒放（硬规则）</strong>：在货物清单里勾选「禁止倒放」的货物，落地面固定为<strong>长×宽</strong>、高度只能是原始高度。</li>
           <li><strong>支撑规则</strong>：任何不落地的货物，<strong>底面中心正下方必须有货物托住</strong>（重心有支撑），不会悬空或倾倒；横跨两件货物摆放也可以。</li>
           <li><strong>两种工作模式</strong>：<strong>自动模式</strong>由程序按所选指标决定底层优先；<strong>手动模式</strong>由你为每类货物设定「优先级」，优先级高的放底层。</li>
@@ -79,7 +81,7 @@
           <li><strong>填货物清单</strong>：逐行填写长/宽/高/数量/重量，类型可选<strong>木箱 / 纸箱 / 托盘</strong>；每行最右侧可删除该行。
             也可展开「从文件 / 文本导入」批量导入 txt / xlsx。</li>
           <li><strong>设参数</strong>：选择工作模式、底层优先指标与计算模式。<strong>标准版</strong>快速稳定；
-            <strong>增强版</strong>把同类货物拼成整齐的块，用束搜索同时比较多种摆法，时间越长通常越紧密（可设搜索时间上限，全部装入会提前结束）。</li>
+            <strong>增强版</strong>把同类货物拼成整齐的块，用束搜索同时比较多种摆法，时间越长通常越紧密（可设搜索时间上限；全部装入后再花一小段时间挑最稳的方案，然后提前结束）。</li>
           <li><strong>点「开始计算」</strong>。计算在服务器上进行，期间可随时取消。</li>
           <li><strong>看结果 &amp; 导出</strong>：查看装载率、三维图与清单，可下载 <strong>Excel 装箱清单</strong> 与 <strong>JSON 方案</strong>。</li>
         </ol>
@@ -128,6 +130,25 @@
             </div>
           </div>
           <div class="alert info" id="metric-manual" hidden>手动模式：底层优先由货物清单中的「优先级」决定（数值越大越靠底层，仍允许叠放）。</div>
+
+          <div class="stable-block">
+            <p class="label-strong">装载稳定性</p>
+            <p class="caption tight" id="stable-caption"></p>
+            <div class="gap-fields">
+              <label class="field">
+                <span>侧壁方向空隙 (m)</span>
+                <input type="number" id="gap-side" min="0" step="0.01" value="0.15" inputmode="decimal">
+              </label>
+              <label class="field">
+                <span>两端方向空隙 (m)</span>
+                <input type="number" id="gap-end" min="0" step="0.01" value="0.4" inputmode="decimal">
+              </label>
+            </div>
+            <div class="fill-opt" id="fill-opt">
+              <label class="switch"><input type="checkbox" id="m-fill"><span class="track" aria-hidden="true"></span><span>凑满宽度（混合摆放）</span></label>
+              <p class="caption tight">允许把一排拆开，让别的货或同一种货换个方向补满宽度和长度：空隙更小、更稳，但摆法更复杂，装柜时需照图摆放。</p>
+            </div>
+          </div>
 
           <label class="field">
             <span>重货预警阈值 (kg)</span>
