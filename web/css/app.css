@@ -340,6 +340,8 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
   color: var(--text-2); cursor: pointer; }
 .viewer-toolbar button:hover { background: var(--accent-soft); color: var(--accent); }
 .viewer-toolbar .sep { width: 1px; margin: 4px 3px; background: var(--border); }
+.viewer-toolbar button svg { width: 10px; height: 10px; margin-right: 4px; vertical-align: -0.5px; }
+.viewer-toolbar button.playing { background: var(--accent-soft); color: var(--accent); }
 .viewer-info { position: absolute; left: 10px; bottom: 10px; padding: 4px 9px; font-size: 12px; color: #4A515C;
   background: rgba(252,252,250,.9); border: 1px solid var(--border); border-radius: 7px; font-variant-numeric: tabular-nums;
   pointer-events: none; }
@@ -369,6 +371,8 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .dual input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(35,71,217,.2); }
 .view-options { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 22px; }
 .view-options .btn { margin-left: auto; }
+.anim-opt { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.anim-opt .segmented.small { min-width: 132px; }
 
 /* ---------------- 结果表格 ---------------- */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
@@ -433,6 +437,8 @@ dialog p { margin: 0 0 12px; color: var(--text-2); }
   .metric .m-value { font-size: 19px; }
   .viewer-wrap { height: 420px; }
   .viewer-toolbar { left: 10px; right: 10px; justify-content: center; }
+  .viewer-toolbar button { padding: 5px 5px; font-size: 12px; }
+  .viewer-toolbar button svg { margin-right: 3px; }
   .view-options .btn { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) {

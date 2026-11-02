@@ -9,6 +9,7 @@ const INPUT_KEY = 'hyt-loader:inputs:v1';
 const RESULT_KEY = 'hyt-loader:result:v1';
 const CARGO_TYPES = ['木箱', '纸箱', '托盘'];
 const POLL_MS = 1000;
+const ANIM_SPEEDS = { slow: 0.5, normal: 1, fast: 2 }; // 动画演示：慢 / 中 / 快（约 20 / 10 / 5 秒）
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -21,6 +22,8 @@ const state = {
   gapSide: 0.15,             // 装载稳定性：侧壁方向（沿宽）空隙参考值，米；输入无效时为 null
   gapEnd: 0.4,               // 两端方向（沿长）空隙参考值，米
   fillRows: false,           // 凑满宽度（混合摆放）
+  animate: false,            // 动画演示：货物按装柜顺序逐件落下
+  animSpeed: 'normal',       // slow | normal | fast
   threshold: 100,
   calcmode: 'standard',      // standard | enhanced
   budget: 600,
@@ -49,6 +52,7 @@ function saveInputs() {
       localStorage.setItem(INPUT_KEY, JSON.stringify({
         workmode: state.workmode, metric: state.metric, strict: state.strict, threshold: state.threshold,
         gapSide: state.gapSide, gapEnd: state.gapEnd, fillRows: state.fillRows, calcmode: state.calcmode, budget: state.budget, shipNo: state.shipNo,
+        animate: state.animate, animSpeed: state.animSpeed,
         container: state.container, rows: state.rows.map(stripRow), cargoFmt: state.cargoFmt,
       }));
     } catch { /* 隐私模式或存储已满：不影响使用 */ }
@@ -69,7 +73,7 @@ function restoreState() {
     const saved = JSON.parse(localStorage.getItem(INPUT_KEY) || 'null');
     if (saved) {
       for (const key of ['workmode', 'metric', 'strict', 'gapSide', 'gapEnd', 'fillRows', 'threshold',
-        'calcmode', 'budget', 'shipNo', 'cargoFmt']) {
+        'calcmode', 'budget', 'shipNo', 'cargoFmt', 'animate', 'animSpeed']) {
         if (saved[key] !== undefined) state[key] = saved[key];
       }
       if (Array.isArray(saved.container) && saved.container.length === 3) state.container = saved.container;
@@ -570,6 +574,7 @@ function clearResult() {
   state.result = null;
   state.restored = false;
   saveResult();
+  stopAnimation();
   $('#result-area').hidden = true;
   $('#empty-hint').hidden = !!state.job;
 }
@@ -589,6 +594,7 @@ function applyResult(result, { restored = false } = {}) {
     viewer.setHighlight(state.highlight);
   }
   buildRanges();
+  if (!restored) requestAutoplay();
 }
 
 function formatTime(ms) {
@@ -685,19 +691,92 @@ function renderLegend(cats) {
     if (c.placed === 0) btn.disabled = true;
     btn.setAttribute('aria-pressed', state.highlight.has(c.category) ? 'true' : 'false');
     btn.addEventListener('click', () => {
+      const prev = new Set(state.highlight);
       if (state.highlight.has(c.category)) state.highlight.delete(c.category);
       else state.highlight.add(c.category);
-      syncHighlight();
+      syncHighlight(prev);
     });
     return btn;
   }));
 }
 
-function syncHighlight() {
+/** 同步图例与三维图；开着动画演示时，新点亮的类别从上方落下（prev 为切换前的高亮集合）。 */
+function syncHighlight(prev = null) {
   for (const chip of $$('#legend .chip')) {
     chip.setAttribute('aria-pressed', state.highlight.has(Number(chip.dataset.category)) ? 'true' : 'false');
   }
-  if (viewer) viewer.setHighlight(state.highlight);
+  if (!viewer) return;
+  viewer.setHighlight(state.highlight);
+  if (state.animate && prev) {
+    const added = [...state.highlight].filter((c) => !prev.has(c));
+    if (added.length) playAnimation(added);
+  }
+}
+
+// ---------------- 动画演示 ---------------- //
+const PLAY_ICON = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8v8.4L10 6z" fill="currentColor"/></svg>';
+const SKIP_ICON = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 2v8L6.5 6zM6.5 2v8l5-4z" fill="currentColor"/></svg>';
+let autoplayPending = false; // 新结果等三维图进入视野后再自动播放
+let viewerVisible = false;
+
+function playAnimation(categories = null) {
+  autoplayPending = false;
+  if (!viewer || !viewer.supported || !state.result) return false;
+  return viewer.play({ categories, speed: ANIM_SPEEDS[state.animSpeed] || 1 });
+}
+
+function stopAnimation() {
+  autoplayPending = false;
+  if (viewer && viewer.supported) viewer.finishAnimation();
+}
+
+function requestAutoplay() {
+  if (!state.animate) return;
+  autoplayPending = true;
+  if (viewerVisible) playAnimation();
+}
+
+function renderAnimControls() {
+  $('#opt-anim').checked = state.animate;
+  $('#anim-speed').hidden = !state.animate;
+  for (const radio of $$('input[name="anim-speed"]')) radio.checked = radio.value === state.animSpeed;
+  $('#btn-anim').hidden = !state.animate;
+}
+
+function renderAnimButton(playing) {
+  const btn = $('#btn-anim');
+  btn.innerHTML = playing ? `${SKIP_ICON}跳过` : `${PLAY_ICON}播放`;
+  btn.title = playing ? '跳过动画，直接显示最终结果' : '播放动画演示：选中的货物按装柜顺序逐件落下';
+  btn.classList.toggle('playing', playing);
+}
+
+function bindAnimation() {
+  renderAnimControls();
+  renderAnimButton(false);
+  if (!viewer.supported) { $('.anim-opt').hidden = true; return; }
+  viewer.onAnimation = renderAnimButton;
+  $('#opt-anim').addEventListener('change', (e) => {
+    state.animate = e.target.checked;
+    renderAnimControls();
+    saveInputs();
+    if (state.animate) playAnimation();
+    else stopAnimation();
+  });
+  for (const radio of $$('input[name="anim-speed"]')) {
+    radio.addEventListener('change', () => {
+      state.animSpeed = radio.value;
+      saveInputs();
+      viewer.setSpeed(ANIM_SPEEDS[state.animSpeed] || 1);
+    });
+  }
+  $('#btn-anim').addEventListener('click', () => {
+    if (viewer.playing) viewer.finishAnimation();
+    else if (!playAnimation()) toast('没有可演示的货物：请先在图例中选中要看的货物', true);
+  });
+  new IntersectionObserver(([entry]) => {
+    viewerVisible = entry.isIntersecting;
+    if (viewerVisible && autoplayPending) playAnimation();
+  }, { threshold: 0.4 }).observe($('#viewer-wrap'));
 }
 
 // ---------------- 分段查看（三个方向的双端滑块） ---------------- //
@@ -926,8 +1005,9 @@ function bindActions() {
   bindFilePick($('#plan-file'));
 
   $('#btn-hl-all').addEventListener('click', () => {
+    const prev = state.highlight;
     state.highlight = new Set(categoryInfo(state.result.plan).map((c) => c.category));
-    syncHighlight();
+    syncHighlight(prev);
   });
   $('#btn-hl-none').addEventListener('click', () => { state.highlight = new Set(); syncHighlight(); });
   $('#btn-reset-range').addEventListener('click', () => {
@@ -985,6 +1065,7 @@ async function init() {
     $('#viewer-fallback').hidden = false;
     $('.viewer-toolbar').hidden = true;
   }
+  bindAnimation();
   if (state.result) {
     try { applyResult(state.result, { restored: true }); } catch { clearResult(); }
   }

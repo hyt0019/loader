@@ -92,6 +92,8 @@
           <li><strong>类别图例</strong>：点击图例切换该类货物的高亮，数量显示的是<strong>本方案实际装入的件数</strong>（未装满时显示「已装 / 应装」）。</li>
           <li><strong>分段查看</strong>：长/宽/高三个方向各有一个两端滑块。实际装柜沿<strong>长度方向</strong>从一端装到另一端，
             拖动「长度方向」的左端或右端，就能模拟从前往后或从后往前的装载过程。</li>
+          <li><strong>动画演示</strong>：打开三维图下方的「动画演示」开关，选中的货物会按装柜顺序（从柜子最里头往柜门、从下往上）逐件从上方落下，
+            速度可选慢 / 中 / 快；右上角「播放」可重看，「跳过」直接看最终结果。开着时每次算完会自动播放一次，点亮某类图例时这类货物也会落下。</li>
         </ul>
         <h4>常见问题</h4>
         <ul>
@@ -315,6 +317,7 @@
                 <button type="button" data-view="side" title="从侧面看（长 × 高）">侧视</button>
                 <button type="button" data-view="end" title="沿长度方向看（宽 × 高）">端视</button>
                 <span class="sep"></span>
+                <button type="button" id="btn-anim" hidden>播放</button>
                 <button type="button" id="btn-shot" title="保存当前画面为图片">截图</button>
                 <button type="button" id="btn-full" title="全屏查看">全屏</button>
               </div>
@@ -329,6 +332,14 @@
             <div class="view-options">
               <label class="switch"><input type="checkbox" id="opt-translucent" checked><span class="track" aria-hidden="true"></span><span>半透明模式（可看到内部货物）</span></label>
               <label class="switch"><input type="checkbox" id="opt-edges" checked><span class="track" aria-hidden="true"></span><span>显示箱体边框（便于区分相邻同色货物）</span></label>
+              <div class="anim-opt">
+                <label class="switch"><input type="checkbox" id="opt-anim"><span class="track" aria-hidden="true"></span><span>动画演示（货物按装柜顺序逐件落下）</span></label>
+                <div class="segmented small" id="anim-speed" role="radiogroup" aria-label="动画速度" hidden>
+                  <label><input type="radio" name="anim-speed" value="slow"><span>慢</span></label>
+                  <label><input type="radio" name="anim-speed" value="normal" checked><span>中</span></label>
+                  <label><input type="radio" name="anim-speed" value="fast"><span>快</span></label>
+                </div>
+              </div>
               <button type="button" class="btn small" id="btn-reset-range">重置显示范围</button>
             </div>
           </section>
