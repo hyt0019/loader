@@ -98,7 +98,7 @@ function newRow(src = {}) {
     n: Math.max(0, Math.round(num(src.n, 1))), wt: num(src.wt, 0),
     type: CARGO_TYPES.includes(typeLabel(src.type)) ? typeLabel(src.type) : '木箱',
     no_flip: !!src.no_flip, prio: Math.round(num(src.prio, 0)), desc: String(src.desc ?? ''),
-    no_stack: !!src.no_stack,
+    no_stack: !!src.no_stack, reducible: !!src.reducible,
   };
 }
 
@@ -122,6 +122,8 @@ function rowElement(row) {
       title="勾选后此类货物不可倒放：落地面固定为长×宽，高只能是原始高度"></td>
     <td class="center"><input type="checkbox" data-k="no_stack" aria-label="不可压"
       title="勾选后此类货物顶上不放任何货物，适合带仪表、怕压的设备"></td>
+    <td class="center col-flex"><input type="checkbox" data-k="reducible" aria-label="可少装"
+      title="装不下时只少装勾选的货物，其他货物保证全部装下；一种都没勾时，默认最后一种可少装"><span class="flex-default" hidden>默认</span></td>
     <td class="col-prio"><input type="number" data-k="prio" step="1" aria-label="优先级" title="数值越大越优先放到底层"></td>
     <td class="center"><button type="button" class="icon-btn" data-act="del" title="删除此行" aria-label="删除此行">${TRASH_SVG}</button></td>`;
   const set = (key, value) => { $(`[data-k="${key}"]`, tr).value = value; };
@@ -132,6 +134,7 @@ function rowElement(row) {
   set('type', row.type);
   $('[data-k="no_flip"]', tr).checked = row.no_flip;
   $('[data-k="no_stack"]', tr).checked = row.no_stack;
+  $('[data-k="reducible"]', tr).checked = row.reducible;
   return tr;
 }
 
@@ -143,9 +146,19 @@ function renderCargoTable() {
 }
 
 function onCargoChanged() {
+  renderFlexDefault();
   renderEstimate();
   renderExportButton();
   saveInputs();
+}
+
+/** 一种都没勾「可少装」时，在清单最后一种有效货物旁标「默认」：装不下时只少装它。 */
+function renderFlexDefault() {
+  const valid = state.rows.filter(isValidRow);
+  const target = valid.length && !valid.some((r) => r.reducible) ? valid[valid.length - 1].id : null;
+  for (const tr of $$('#cargo-table tbody tr')) {
+    $('.flex-default', tr).hidden = Number(tr.dataset.id) !== target;
+  }
 }
 
 function bindCargoTable() {
@@ -159,6 +172,7 @@ function bindCargoTable() {
     if (key === 'desc') row.desc = input.value;
     else if (key === 'no_flip') row.no_flip = input.checked;
     else if (key === 'no_stack') row.no_stack = input.checked;
+    else if (key === 'reducible') row.reducible = input.checked;
     else if (key === 'type') row.type = input.value;
     else {
       const value = input.value === '' ? 0 : Number(input.value);
@@ -276,7 +290,8 @@ function renderModeDependent() {
   $('#cargo-table').classList.toggle('show-prio', manual);
   $('#cargo-caption').textContent = manual
     ? '直接在下表修改数值；勾选「禁止倒放」的货物不会被倒置摆放，勾选「不可压」的货物顶上不放其他货物；「优先级」数值越大越优先放到底层。每行最右侧可删除该行。'
-    : '直接在下表修改数值，类型用下拉选择；勾选「禁止倒放」的货物不会被倒置摆放，勾选「不可压」的货物顶上不放其他货物；每行最右侧可删除该行。';
+    : '直接在下表修改数值，类型用下拉选择；勾选「禁止倒放」的货物不会被倒置摆放，勾选「不可压」的货物顶上不放其他货物；'
+      + '装不下时只少装勾选「可少装」的货物，都不勾时默认少装最后一种。每行最右侧可删除该行。';
   $('#budget-field').hidden = state.calcmode !== 'enhanced';
   $('#budget-out').textContent = String(state.budget);
 }

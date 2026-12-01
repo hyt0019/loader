@@ -178,7 +178,8 @@ def _maxrects_pack(container_xy, rectangles, mode='compact'):
 class ContainerPacker:
     def __init__(self, container, boxes, weight_threshold=100,
                  no_flip=None, priority=None, bottom_metric='none', descriptions=None,
-                 no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False):
+                 no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False,
+                 reducible=None):
         """三维装箱器。
 
         新增参数：
@@ -201,6 +202,9 @@ class ContainerPacker:
                          装不下时不影响结果。手动模式不做此搜索。
           fill_rows:     「凑满宽度」：上述搜索中额外允许少排几排、让其他货物或同一种货物换个
                          方向补满宽度 / 长度（摆法更复杂）；仅在给出 gap_limits 时生效。
+          reducible:     每类货物是否「可少装」。可为 list 或 dict{io: bool}。装不下时只少装勾选的货物，
+                         其余货物保证全部装下（见 _pack_reduced）；其余货物本身就装不下时退回尽量装满。
+                         没有勾选或全部勾选时不起作用。手动模式不使用。
         """
         self.container = tuple(int(x) for x in container)
         self.boxes = [
@@ -221,6 +225,11 @@ class ContainerPacker:
         self.stack_rules = any(attr != FREE_STACK for attr in self.stack_attrs.values())
         self.gap_limits = tuple(int(v) for v in gap_limits) if gap_limits else None
         self.fill_rows = bool(fill_rows) and self.gap_limits is not None
+        self.reducible = self._normalize_flags(reducible, bool, False)
+        # 最近一次计算是否按「可少装」处理：None / 'applied'（只少装了可少装货物）/ 'impossible'
+        self.reduce_status = None
+        # 可少装标记是不是「一种都没勾、默认最后一种」得来的（只影响提示文字，由 run_packing 设置）
+        self.reduce_default = False
         self.container_volume = self.container[0] * self.container[1] * self.container[2]
         self.total_units = sum(b[3] for b in self.boxes)
         self.cell = max(1, min(self.container) // 15) if self.container and min(self.container) else 1
@@ -1624,19 +1633,23 @@ class ContainerPacker:
         return ordered, orient_map
 
     # ---------------- 对外：标准版 ---------------- #
-    # 标准版块构建束搜索的补全次数上限：按次数而非时间封顶，同样输入结果完全一致
-    STANDARD_BEAM_EVALUATIONS = 100
+    # 标准版块构建束搜索的补全次数上限：按次数而非时间封顶，同样输入结果完全一致。
+    # 每次补全只要几毫秒，2000 次在上千件的清单上也不到半秒；原先的 100 次在「差一点装满」
+    # 的清单上常常不够（例如 20GP、全部禁止倒放的 666 件清单：100 次少装 7 件，2000 次全部装下）。
+    STANDARD_BEAM_EVALUATIONS = 2000
 
     def pack(self):
         """标准版：块构建（贪心 + 短束搜索 + 组合块贪心）与原有逐箱策略取更优者。
 
         依次尝试，任何一步已把货物全部装入就停止；都装不下时再运行原有的
         确定性逐箱策略（长宽两种朝向 × 多种排序）作为下界，取体积最大的方案。
+        有「可少装」货物且装不下时，改为只少装这些货物（见 _pack_reduced）。
         全部装入且给出 gap_limits 时，再做固定次数的稳定性搜索（见 _stabilize）。
         全程不按时间截断，同样的输入每次结果相同。
         返回 (是否全部装入, 说明)。
         """
         total = self.total_units
+        self.reduce_status = None
         if self.bottom_metric == 'manual':
             return self._pack_manual(total)  # 手动模式：严格按用户优先级摆放
         block = None
@@ -1655,6 +1668,12 @@ class ContainerPacker:
                 rank_first = options.get('rank_first', False)
             if block is not None and block[0] == total:
                 break
+        flexible = self._reduce_targets()
+        if flexible and (block is None or block[0] < total):
+            result = self._pack_reduced(flexible, block)
+            if result is not None:
+                return result
+            # 不装可少装货物，其余货物也装不下：退回下面的尽量装满，并在说明里提示
         best_fit, best = None, None
         if block is not None:
             best_fit = self._candidate_fit(block)
@@ -1678,7 +1697,8 @@ class ContainerPacker:
         if placed == total:
             self._stabilize(rank_first=rank_first)
             return True, "成功"
-        return False, (f"已尽最大努力装载：装入 {placed}/{total} 件，"
+        return False, (self._impossible_note(flexible)
+                       + f"已尽最大努力装载：装入 {placed}/{total} 件，"
                        f"空间利用率 {used / self.container_volume * 100:.1f}%（其余货物放不下）")
 
     # ---------------- 对外：手动优先级 ---------------- #
@@ -1703,14 +1723,19 @@ class ContainerPacker:
 
     # ---------------- 对外：增强版（块构建束搜索 / 列模式 / MaxRects / 遗传搜索） ---------------- #
     def pack_enhanced(self, time_budget=600.0, rng_seed=20260719,
-                      population=24, verbose=True):
+                      population=24, verbose=True, reduce=True):
         """增强版：块构建束搜索为主，列模式、MaxRects 与遗传搜索为辅，保证不劣于标准版。
 
         time_budget: 搜索时间上限（秒）；全部货物装入后会提前结束——给出 gap_limits 时，
                      先再用一部分时间寻找侧面空隙最小的方案（见 _stabilize）。
+        reduce:      有「可少装」货物时按其处理（见 _pack_enhanced_reduced）；False 时只求尽量装满。
         返回 (是否装入, 说明, 统计信息 dict)。
         """
         total = self.total_units
+        self.reduce_status = None
+        flexible = self._reduce_targets() if reduce and self.bottom_metric != 'manual' else None
+        if flexible:
+            return self._pack_enhanced_reduced(flexible, time_budget, rng_seed, population, verbose)
         if self.bottom_metric == 'manual':
             # 手动模式的摆放顺序由用户优先级确定，无需搜索；直接按优先级装箱
             fits, msg = self._pack_manual(total)
@@ -1925,6 +1950,182 @@ class ContainerPacker:
             return True, "成功", stats
         return False, (f"已尽最大努力搜索：装入 {placed}/{total} 件，"
                        f"空间利用率 {stats['utilization'] * 100:.1f}%（其余货物放不下）"), stats
+
+    # ---------------- 可少装：装不下时只少装勾选的货物 ---------------- #
+    def _reduce_targets(self):
+        """「可少装」的类别下标集合；没有勾选、或全部勾选（等于不限制）时返回 None。"""
+        present = [io for _, _, _, n, _, _, io in self.boxes if n > 0]
+        flexible = {io for io in present if self.reducible.get(io)}
+        if not flexible or len(flexible) == len(present):
+            return None
+        return flexible
+
+    def _with_quantities(self, quantities, gap_limits=None):
+        """同样的货物与规则、只改部分类别件数（quantities: {io: 件数}）的装箱器；类别下标不变。"""
+        boxes = [(l, w, h, quantities.get(io, n), weight, t)
+                 for l, w, h, n, weight, t, io in self.boxes]
+        return ContainerPacker(self.container, boxes, self.weight_threshold,
+                               no_flip=self.no_flip, priority=self.priority,
+                               bottom_metric=self.bottom_metric, descriptions=self.descriptions,
+                               no_stack=self.no_stack, strict_stack=self.strict_stack,
+                               gap_limits=gap_limits, fill_rows=self.fill_rows)
+
+    def _full_block_candidate(self):
+        """用标准版的几种块构建试装；能全部装下时返回 (候选解, rank_first)，否则 None。"""
+        variants = [{}, {'general': True}]
+        if self.stack_rules:
+            variants += [{'rank_first': True}, {'general': True, 'rank_first': True}]
+        for options in variants:
+            candidate, _ = self._block_candidate(
+                max_evaluations=None if options.get('general') else self.STANDARD_BEAM_EVALUATIONS,
+                **options)
+            if candidate is not None and candidate[0] == self.total_units:
+                return candidate, options.get('rank_first', False)
+        return None
+
+    def _pack_reduced(self, flexible, base=None, deadline=None, stabilize_until=None):
+        """装不下时只少装 flexible 里的货物：其余货物必须全部装下，可少装的货物尽量多装。
+
+        候选方案（都要求其余货物全部装下，取已装体积最大的）：
+          ① base：已有的尽量装满方案，若恰好只少装了可少装货物；
+          ② 块构建 + 二分：可少装货物按同一比例减少，找块构建能全部装下的最大比例；
+          ③ 逐件策略：可少装货物排在最后，其余货物先装，剩下的空间再补可少装货物；
+          ④ 增强版（给出 deadline 时）：从目前的件数往上，用增强版搜索在剩余时间内继续二分。
+        选定后对这批货物做稳定性搜索（标准版固定次数；增强版到 stabilize_until 为止）。
+        其余货物本身就装不下时返回 None；否则返回 (False, 说明)。
+        """
+        fixed_total = sum(n for _, _, _, n, _, _, io in self.boxes if io not in flexible)
+        best = None  # (适应度, 方案, 编号信息, rank_first)
+
+        def consider(candidate, rank_first=False):
+            nonlocal best
+            if candidate is None:
+                return
+            counts = Counter(info['input_order'] for info in candidate[4])
+            if sum(c for io, c in counts.items() if io not in flexible) < fixed_total:
+                return
+            fit = self._candidate_fit(candidate)
+            if best is None or fit > best[0]:
+                best = (fit, list(candidate[3]), [dict(info) for info in candidate[4]], rank_first)
+
+        consider(base)
+        scale = max(self.boxes[io][3] for io in flexible)
+
+        def quantities(level):
+            return {io: self.boxes[io][3] * level // scale for io in flexible}
+
+        def block_fits(level):
+            found = self._with_quantities(quantities(level))._full_block_candidate()
+            if found is not None:
+                consider(*found)
+            return found is not None
+
+        if block_fits(0):
+            low, high = 0, scale  # low 级能全部装下；scale 级（原始件数）已知装不下
+            while high - low > 1:
+                mid = (low + high) // 2
+                if block_fits(mid):
+                    low = mid
+                else:
+                    high = mid
+
+        for ordered, orient_map in self._deterministic_policies():
+            order = ([box for box in ordered if box[6] not in flexible]
+                     + [box for box in ordered if box[6] in flexible])
+            for swap in (False, True):
+                _, placed, used, sink = self._solve(swap, order, orient_map, record=True)
+                consider((placed, used, sink, self.packing_plan, self.box_colors))
+
+        if best is not None and deadline is not None:
+            counts = Counter(info['input_order'] for info in best[2])
+            low = min(counts.get(io, 0) * scale // self.boxes[io][3] for io in flexible)
+            high = scale
+            while high - low > 1:
+                remaining = deadline - time.time()
+                steps = max(1, math.ceil(math.log2(high - low)))
+                share = remaining / steps
+                if share < 5.0:
+                    break
+                mid = (low + high) // 2
+                trial = self._with_quantities(quantities(mid))
+                fits, _, _ = trial.pack_enhanced(time_budget=share, verbose=False, reduce=False)
+                if fits:
+                    consider(trial._current_candidate())
+                    low = mid
+                else:
+                    high = mid
+
+        if best is None:
+            return None
+        _, plan, colors, rank_first = best
+        if self.gap_limits is not None:
+            counts = Counter(info['input_order'] for info in colors)
+            chosen = self._with_quantities({io: counts.get(io, 0) for io in flexible},
+                                           gap_limits=self.gap_limits)
+            chosen._restore_plan(plan, colors)
+            stop = None
+            if stabilize_until is not None:
+                stop = max(time.time(), stabilize_until)
+            chosen._stabilize(rank_first=rank_first, deadline=stop)
+            plan, colors = chosen.packing_plan, chosen.box_colors
+        self._restore_plan(plan, colors)
+        self.reduce_status = 'applied'
+        return False, self._reduced_message(flexible)
+
+    def _pack_enhanced_reduced(self, flexible, time_budget, rng_seed, population, verbose):
+        """增强版 + 可少装：先用 40% 的时间照常争取全部装下；装不下时用剩下的时间只少装可少装货物。"""
+        t0 = time.time()
+        fits, msg, stats = self.pack_enhanced(time_budget * 0.4, rng_seed, population,
+                                              verbose=False, reduce=False)
+        if fits:
+            return fits, msg, stats
+        base = self._current_candidate()
+        end = t0 + time_budget
+        share = min(self.STABLE_MAX_SECONDS, max(10.0, time_budget * 0.1)) if self.gap_limits else 0.0
+        result = self._pack_reduced(flexible, base, deadline=end - share, stabilize_until=end)
+        if result is None:
+            self._restore_plan(base[3], base[4])
+            msg = self._impossible_note(flexible) + msg
+        else:
+            _, msg = result
+            stats['strategy'] = 'reduce_flexible'
+        used = sum(l * w * h for _, _, _, l, w, h in self.packing_plan)
+        stats.update(placed=len(self.packing_plan), optimal_full=False,
+                     utilization=used / self.container_volume if self.container_volume else 0.0,
+                     seconds=round(time.time() - t0, 1))
+        if verbose:
+            print(f"  [增强版] 用时 {stats['seconds']}s，装入 {stats['placed']}/{self.total_units}，"
+                  f"空间利用率 {stats['utilization'] * 100:.1f}%")
+        return False, msg, stats
+
+    def _category_name(self, io):
+        """提示文字里的货物名称：有品名用品名，否则用「类别N（长×宽×高 m）」。"""
+        desc = str(self.descriptions.get(io, '') or '').strip()
+        if desc:
+            return desc
+        l, w, h = self.boxes[io][:3]
+        return f"类别{io + 1}（{l / MM:g}×{w / MM:g}×{h / MM:g} m）"
+
+    def _reduced_message(self, flexible):
+        counts = Counter(info['input_order'] for info in self.box_colors)
+        parts = [f"「{self._category_name(io)}」{self.boxes[io][3] - counts.get(io, 0)} 件"
+                 for io in sorted(flexible) if counts.get(io, 0) < self.boxes[io][3]]
+        used = sum(l * w * h for _, _, _, l, w, h in self.packing_plan)
+        lead = ('没有勾选「可少装」，默认只少装清单最后一种：少装了' if self.reduce_default
+                else '按「可少装」设置，只少装了')
+        return (f"{lead}{'、'.join(parts)}，其他货物全部装下；"
+                f"装入 {len(self.packing_plan)}/{self.total_units} 件，"
+                f"空间利用率 {used / self.container_volume * 100:.1f}%")
+
+    def _impossible_note(self, flexible):
+        """可少装货物一件不装、其余货物也装不下时的提示前缀；没有可少装货物时为空。"""
+        if not flexible:
+            return ''
+        self.reduce_status = 'impossible'
+        names = ''.join(f"「{self._category_name(io)}」" for io in sorted(flexible))
+        if self.reduce_default:
+            names = f"清单最后一种{names}"
+        return f"就算{names}一件不装，其他货物也装不下，这次按尽量装满计算。"
 
     # --------------------------------------------------------------------- #
     #                              可视化                                    #

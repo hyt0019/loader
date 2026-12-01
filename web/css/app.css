@@ -282,6 +282,10 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .cargo-table .icon-btn:hover { color: #B4382B; border-color: #E7B8B2; background: #FDF4F3; }
 .cargo-table .icon-btn svg { width: 16px; height: 16px; }
 .cargo-table:not(.show-prio) .col-prio { display: none; }
+/* 「可少装」只在自动模式下使用；都没勾时在最后一种旁标「默认」 */
+.cargo-table.show-prio .col-flex { display: none; }
+.cargo-table .flex-default { display: block; margin-top: 1px; font-size: 10.5px; line-height: 1.2; color: var(--muted); }
+.cargo-table .flex-default[hidden] { display: none; }
 .empty-note { margin: 10px 0 0; }
 
 /* ---------------- 指标 ---------------- */

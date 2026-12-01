@@ -109,6 +109,7 @@ class CargoRow(BaseModel):
     prio: float = Field(0.0, ge=-1_000_000, le=1_000_000)
     desc: str = Field('', max_length=200)
     no_stack: bool = False  # 不可压：顶上不能放任何货物
+    reducible: bool = False  # 可少装：装不下时只少装勾选的货物（都不勾时默认最后一种）
 
     @field_validator('type')
     @classmethod
@@ -153,10 +154,11 @@ class PlanExport(BaseModel):
 # --------------------------------------------------------------------------- #
 #                                 工具函数                                     #
 # --------------------------------------------------------------------------- #
-def _rows_from_boxes(boxes, descriptions=None, no_flip=None, priority=None, no_stack=None):
+def _rows_from_boxes(boxes, descriptions=None, no_flip=None, priority=None, no_stack=None,
+                     reducible=None):
     """内部 boxes(mm) -> 网页货物行(米、中文类型)。"""
     descriptions, no_flip, priority = descriptions or [], no_flip or [], priority or []
-    no_stack = no_stack or []
+    no_stack, reducible = no_stack or [], reducible or []
     rows = []
     for i, (l, w, h, n, weight, t) in enumerate(boxes):
         rows.append({
@@ -166,6 +168,7 @@ def _rows_from_boxes(boxes, descriptions=None, no_flip=None, priority=None, no_s
             'prio': float(priority[i]) if i < len(priority) else 0.0,
             'desc': str(descriptions[i]) if i < len(descriptions) else '',
             'no_stack': bool(no_stack[i]) if i < len(no_stack) else False,
+            'reducible': bool(reducible[i]) if i < len(reducible) else False,
         })
     return rows
 
@@ -217,7 +220,8 @@ async def health():
 @app.get('/api/config')
 async def config():
     sample_rows = [{'l': l, 'w': w, 'h': h, 'n': n, 'wt': wt, 'type': t,
-                    'no_flip': nf, 'prio': prio, 'desc': desc, 'no_stack': False}
+                    'no_flip': nf, 'prio': prio, 'desc': desc, 'no_stack': False,
+                    'reducible': False}
                    for (l, w, h, n, wt, t, nf, prio, desc) in SAMPLE_CARGO]
     return {
         'presets': {name: list(dims) for name, dims in CONTAINER_PRESETS.items()},
@@ -276,7 +280,7 @@ async def cancel_job(job_id: str):
 
 @app.post('/api/cargo/import')
 async def import_cargo(file: Optional[UploadFile] = File(None), text: Optional[str] = Form(None)):
-    no_flip = priority = no_stack = None
+    no_flip = priority = no_stack = reducible = None
     try:
         if file is not None and file.filename:
             content = await _read_upload(file)
@@ -288,6 +292,7 @@ async def import_cargo(file: Optional[UploadFile] = File(None), text: Optional[s
                 container, boxes, ship_no = data['container'], data['boxes'], data['ship_no']
                 descriptions, no_flip = data['descriptions'], data['no_flip']
                 priority, no_stack = data['priority'], data['no_stack']
+                reducible = data['reducible']
             else:
                 raise HTTPException(400, '仅支持 txt 或 xlsx 文件')
         elif text and text.strip():
@@ -301,7 +306,7 @@ async def import_cargo(file: Optional[UploadFile] = File(None), text: Optional[s
     return {
         'container': [c / MM for c in container],
         'ship_no': ship_no,
-        'rows': _rows_from_boxes(boxes, descriptions, no_flip, priority, no_stack),
+        'rows': _rows_from_boxes(boxes, descriptions, no_flip, priority, no_stack, reducible),
     }
 
 
@@ -330,7 +335,8 @@ async def import_plan(file: UploadFile = File(...)):
         'container': [c / MM for c in form['container']],
         'ship_no': form['ship_no'],
         'rows': _rows_from_boxes(form['boxes'], form['descriptions'],
-                                 form['no_flip'], form['priority'], form['no_stack']),
+                                 form['no_flip'], form['priority'], form['no_stack'],
+                                 form['reducible']),
         'result': {'plan': plan_json, 'stats': stats,
                    'fits': stats['placed'] == stats['total'],
                    'msg': '', 'note': None, 'mode': 'imported'},

@@ -81,7 +81,7 @@ def parse_xlsx(file_like):
 
 def parse_cargo_xlsx(file_like):
     """读取货物清单 xlsx，返回 dict：container / boxes / ship_no / descriptions /
-    no_flip / priority / no_stack（各列表按 boxes 顺序对齐）。"""
+    no_flip / priority / no_stack / reducible（各列表按 boxes 顺序对齐）。"""
     import openpyxl
     wb = openpyxl.load_workbook(file_like, data_only=True)
     sheet = wb.active
@@ -100,7 +100,7 @@ def parse_cargo_xlsx(file_like):
             if isinstance(v, str) and v.startswith('零件描述'):
                 hdr = rr
                 break
-        boxes, descriptions, no_flip, priority, no_stack = [], [], [], [], []
+        boxes, descriptions, no_flip, priority, no_stack, reducible = [], [], [], [], [], []
         if hdr:
             for rr in range(hdr + 1, sheet.max_row + 1):
                 l = sheet.cell(row=rr, column=2).value
@@ -119,10 +119,12 @@ def parse_cargo_xlsx(file_like):
                 priority.append(to_float(sheet.cell(row=rr, column=9).value, 0.0))
                 # 第 10 列「不可压」由新版导出；旧文件没有这一列时为空，按「否」处理
                 no_stack.append(_parse_bool(sheet.cell(row=rr, column=10).value, False))
+                # 第 11 列「可少装」同理，旧文件没有时按「否」处理
+                reducible.append(_parse_bool(sheet.cell(row=rr, column=11).value, False))
         wb.close()
         return {'container': container, 'boxes': boxes, 'ship_no': ship_no,
                 'descriptions': descriptions, 'no_flip': no_flip, 'priority': priority,
-                'no_stack': no_stack}
+                'no_stack': no_stack, 'reducible': reducible}
 
     # 旧版定位格式（向后兼容）：第一行为集装箱长宽高
     container = tuple(to_mm(cell.value) for cell in list(sheet[1])[:3])
@@ -137,7 +139,8 @@ def parse_cargo_xlsx(file_like):
     wb.close()
     return {'container': container, 'boxes': boxes, 'ship_no': ship_no,
             'descriptions': [''] * len(boxes), 'no_flip': [False] * len(boxes),
-            'priority': [0.0] * len(boxes), 'no_stack': [False] * len(boxes)}
+            'priority': [0.0] * len(boxes), 'no_stack': [False] * len(boxes),
+            'reducible': [False] * len(boxes)}
 
 
 
@@ -243,6 +246,22 @@ def rows_to_boxes_full(rows):
     return boxes, no_flip, priority, descriptions, no_stack
 
 
+def rows_reducible(rows):
+    """货物行 -> 「可少装」标记列表，与 rows_to_boxes_full 的 boxes 同序（同样跳过无效行）。"""
+    return [_parse_bool(r.get('reducible', False), False) for r in _valid_rows(rows)]
+
+
+def default_reducible(reducible, count):
+    """实际使用的「可少装」标记：一种都没勾时，默认清单最后一种可少装。
+    返回 (标记列表, 是否用了默认值)。"""
+    flags = [bool(v) for v in (reducible or [])][:count]
+    flags += [False] * (count - len(flags))
+    if count and not any(flags):
+        flags[-1] = True
+        return flags, True
+    return flags, False
+
+
 def _valid_rows(rows):
     return [r for r in rows
             if to_mm(r['l']) > 0 and to_mm(r['w']) > 0 and to_mm(r['h']) > 0 and to_int(r['n']) > 0]
@@ -304,7 +323,7 @@ def build_cargo_xlsx(container_mm, rows, ship_no=''):
 
     # 表头（第 4 行）
     header = ['零件描述 / 品名', '长(m)', '宽(m)', '高(m)', '数量', '重量(kg)',
-              '类型', '禁止倒放', '优先级', '不可压']
+              '类型', '禁止倒放', '优先级', '不可压', '可少装']
     HEAD_ROW = 4
     for j, name in enumerate(header, start=1):
         c = ws.cell(row=HEAD_ROW, column=j, value=name)
@@ -319,14 +338,15 @@ def build_cargo_xlsx(container_mm, rows, ship_no=''):
         vals = [str(r.get('desc', '')), float(r['l']), float(r['w']), float(r['h']),
                 int(r['n']), float(r['wt']), label,
                 '是' if _parse_bool(r.get('no_flip'), False) else '否', int(r.get('prio', 0)),
-                '是' if _parse_bool(r.get('no_stack'), False) else '否']
+                '是' if _parse_bool(r.get('no_stack'), False) else '否',
+                '是' if _parse_bool(r.get('reducible'), False) else '否']
         for j, v in enumerate(vals, start=1):
             c = ws.cell(row=rrow, column=j, value=v)
             c.border = border
             if j >= 2:
                 c.alignment = center
 
-    for idx, width in enumerate([26, 10, 10, 10, 8, 11, 9, 10, 8, 8], start=1):
+    for idx, width in enumerate([26, 10, 10, 10, 8, 11, 9, 10, 8, 8, 8], start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
     ws.freeze_panes = f'A{HEAD_ROW + 1}'
     buf = io.BytesIO()
@@ -340,13 +360,18 @@ def build_cargo_xlsx(container_mm, rows, ship_no=''):
 # --------------------------------------------------------------------------- #
 def run_packing(container, boxes, threshold, mode, budget,
                 no_flip=None, priority=None, bottom_metric='none', descriptions=None,
-                no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False):
+                no_stack=None, strict_stack=False, gap_limits=None, fill_rows=False,
+                reducible=None):
     """装箱计算。gap_limits=(侧壁, 两端) mm 时：全部装得下的情况下挑侧面空隙最小的方案，
-    并在 stats['gaps'] 中给出空隙检查结果；fill_rows 为「凑满宽度」开关。"""
+    并在 stats['gaps'] 中给出空隙检查结果；fill_rows 为「凑满宽度」开关。
+    reducible 为各类「可少装」标记：装不下时只少装勾选的货物；一种都没勾时默认最后一种可少装。"""
+    reducible, by_default = default_reducible(reducible, len(boxes))
     packer = ContainerPacker(container, boxes, threshold, no_flip=no_flip,
                              priority=priority, bottom_metric=bottom_metric,
                              descriptions=descriptions, no_stack=no_stack,
-                             strict_stack=strict_stack, gap_limits=gap_limits, fill_rows=fill_rows)
+                             strict_stack=strict_stack, gap_limits=gap_limits, fill_rows=fill_rows,
+                             reducible=reducible)
+    packer.reduce_default = by_default
     if mode == "enhanced":
         fits, msg, stats = packer.pack_enhanced(time_budget=budget, verbose=False)
     else:
@@ -381,8 +406,10 @@ def gap_check_text(gaps, side):
     return f'{count} 件超过 {limit:g} m（最大 {largest:.2f} m）'
 
 
-def constraint_labels(no_flip=None, bottom_metric='none', no_stack=None, strict_stack=False):
-    """本次计算启用的、可能减少装载件数的限制（用于提示文字）。"""
+def constraint_labels(no_flip=None, bottom_metric='none', no_stack=None, strict_stack=False,
+                      packer=None):
+    """本次计算启用的、可能减少装载件数的限制（用于提示文字）。给出 packer 时，
+    若这次按「可少装」只少装了指定货物，也算一项限制。"""
     labels = []
     if no_flip and any(no_flip):
         labels.append('禁止倒放')
@@ -392,6 +419,8 @@ def constraint_labels(no_flip=None, bottom_metric='none', no_stack=None, strict_
         labels.append('严格叠放规则')
     if no_stack and any(no_stack):
         labels.append('不可压')
+    if packer is not None and packer.reduce_status == 'applied':
+        labels.append('只少装最后一种' if packer.reduce_default else '可少装')
     return labels
 
 
@@ -454,6 +483,7 @@ def build_category_summary(packer):
             '禁止倒放': '是' if packer.no_flip.get(io, False) else '否',
             '优先级': packer.priority.get(io, 0),
             '不可压': '是' if packer.no_stack.get(io, False) else '否',
+            '可少装': '是' if packer.reducible.get(io, False) else '否',
             '已装重量(kg)': round(weight * p, 1),
             '单件体积(m³)': round(l * w * h / 1e9, 4),
             '已装体积(m³)': round(l * w * h * p / 1e9, 3),
@@ -511,7 +541,7 @@ def build_json_bytes(packer, ship_no=''):
     data = {
         'ship_no': ship_no,
         'container': [c / MM for c in packer.container],
-        # 第 10 列为「不可压」；strict_stack 记录严格执行的底层优先指标（空字符串 = 未启用）
+        # 第 10 列为「不可压」，第 11 列为「可少装」；strict_stack 记录严格执行的底层优先指标（空字符串 = 未启用）
         'strict_stack': strict_metric(packer),
         # 计算时用的空隙参考值（侧壁方向, 两端方向，米），载入方案时按它做空隙检查
         'gap_limits': [v / MM for v in (packer.gap_limits or DEFAULT_GAP_LIMITS)],
@@ -519,7 +549,8 @@ def build_json_bytes(packer, ship_no=''):
                    packer.descriptions.get(i, ''),
                    bool(packer.no_flip.get(i, False)),
                    packer.priority.get(i, 0),
-                   bool(packer.no_stack.get(i, False))]
+                   bool(packer.no_stack.get(i, False)),
+                   bool(packer.reducible.get(i, False))]
                   for (l, w, h, n, weight, t, i) in packer.boxes],
         'packing_plan': [
             {'position': [p / MM for p in pos[:3]], 'dimensions': [p / MM for p in pos[3:]], 'box_info': info}
@@ -548,21 +579,22 @@ def _plan_gap_limits(plan):
 def load_plan_into_packer(plan):
     """从已保存的方案 JSON 重建 packer（仅用于查看，不重新计算）。"""
     container = tuple(to_mm(x) for x in plan['container'])
-    boxes, descriptions, no_flip, priority, no_stack = [], [], [], [], []
+    boxes, descriptions, no_flip, priority, no_stack, reducible = [], [], [], [], [], []
     for b in plan['boxes']:
         l, w, h, n, weight, t = b[:6]
         boxes.append((to_mm(l), to_mm(w), to_mm(h), int(n), float(weight), t))
         descriptions.append(b[6] if len(b) > 6 else '')
-        # 第 8~10 列由新版方案保存；旧 JSON 没有这些列时保持原来的默认行为。
+        # 第 8~11 列由新版方案保存；旧 JSON 没有这些列时保持原来的默认行为。
         no_flip.append(_parse_bool(b[7], False) if len(b) > 7 else False)
         priority.append(to_float(b[8], 0.0) if len(b) > 8 else 0.0)
         no_stack.append(_parse_bool(b[9], False) if len(b) > 9 else False)
+        reducible.append(_parse_bool(b[10], False) if len(b) > 10 else False)
     metric = plan.get('strict_stack') or ''
     metric = metric if metric in STACK_RULE_LABELS else ''
     packer = ContainerPacker(container, boxes, no_flip=no_flip,
                              priority=priority, descriptions=descriptions, no_stack=no_stack,
                              bottom_metric=metric or 'none', strict_stack=bool(metric),
-                             gap_limits=_plan_gap_limits(plan))
+                             gap_limits=_plan_gap_limits(plan), reducible=reducible)
     packer.packing_plan = [
         (to_mm(it['position'][0]), to_mm(it['position'][1]), to_mm(it['position'][2]),
          to_mm(it['dimensions'][0]), to_mm(it['dimensions'][1]), to_mm(it['dimensions'][2]))
@@ -644,8 +676,9 @@ def load_plan_xlsx(file_like):
         no_flip = _parse_bool(row.get('禁止倒放'), False)
         priority = to_float(row.get('优先级'), 0.0)
         no_stack = _parse_bool(row.get('不可压'), False)
+        reducible = _parse_bool(row.get('可少装'), False)
         categories.append((category, dims_m, quantity, weight, type_code,
-                           description, no_flip, priority, no_stack))
+                           description, no_flip, priority, no_stack, reducible))
 
     categories.sort(key=lambda item: item[0])
     expected = list(range(1, len(categories) + 1))
@@ -654,18 +687,19 @@ def load_plan_xlsx(file_like):
         raise ValueError(f'分类汇总表的类别编号应从 1 连续排列，实际为：{actual}')
 
     boxes = [(to_mm(dims[0]), to_mm(dims[1]), to_mm(dims[2]), quantity, weight, type_code)
-             for _, dims, quantity, weight, type_code, _, _, _, _ in categories]
+             for _, dims, quantity, weight, type_code, *_ in categories]
     descriptions = [item[5] for item in categories]
     no_flip = [item[6] for item in categories]
     priority = [item[7] for item in categories]
     no_stack = [item[8] for item in categories]
+    reducible = [item[9] for item in categories]
     metric = stack_rule_metric(summary.get('叠放规则'))
     limits = [_gap_limit_from_text(summary.get(name)) for name in ('侧壁方向空隙', '两端方向空隙')]
     gap_limits = tuple(limits) if None not in limits else DEFAULT_GAP_LIMITS
     packer = ContainerPacker(container, boxes, no_flip=no_flip,
                              priority=priority, descriptions=descriptions, no_stack=no_stack,
                              bottom_metric=metric or 'none', strict_stack=bool(metric),
-                             gap_limits=gap_limits)
+                             gap_limits=gap_limits, reducible=reducible)
 
     detail_rows = _xlsx_table(
         wb['装箱清单'],
@@ -684,8 +718,7 @@ def load_plan_xlsx(file_like):
         if any(value <= 0 for value in placed_m) or any(value < 0 for value in position_m):
             raise ValueError(f'装载顺序 {number} 的摆放尺寸或位置无效')
 
-        (_, original_m, _, category_weight, type_code, category_desc,
-         _, _, _) = categories[category - 1]
+        _, original_m, _, category_weight, type_code, category_desc, *_ = categories[category - 1]
         type_counts[type_code] = type_counts.get(type_code, 0) + 1
         packer.packing_plan.append(tuple(to_mm(value) for value in position_m + placed_m))
         packer.box_colors.append({
@@ -727,6 +760,7 @@ def saved_plan_form_data(packer, ship_no=''):
         'no_flip': [bool(packer.no_flip.get(io, False)) for io in input_orders],
         'priority': [packer.priority.get(io, 0) for io in input_orders],
         'no_stack': [bool(packer.no_stack.get(io, False)) for io in input_orders],
+        'reducible': [bool(packer.reducible.get(io, False)) for io in input_orders],
         'strict_stack': strict_metric(packer),
     }
 

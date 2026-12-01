@@ -3,8 +3,8 @@
 import json
 
 from packer_pro import to_mm
-from planner_core import (baseline_note, build_json_bytes, constraint_labels, rows_to_boxes_full,
-                          run_packing)
+from planner_core import (baseline_note, build_json_bytes, constraint_labels, rows_reducible,
+                          rows_to_boxes_full, run_packing)
 
 
 def compute_plan(params):
@@ -23,10 +23,11 @@ def compute_plan(params):
         container, boxes, threshold, mode, params['budget'],
         no_flip=no_flip, priority=priority, bottom_metric=bottom_metric,
         descriptions=descriptions, no_stack=no_stack, strict_stack=strict_stack,
-        gap_limits=gap_limits, fill_rows=bool(params.get('fill_rows')))
+        gap_limits=gap_limits, fill_rows=bool(params.get('fill_rows')),
+        reducible=rows_reducible(params['rows']))
     note = None
     # 约束导致装不满时，对照无约束方案并提示代价
-    labels = constraint_labels(no_flip, bottom_metric, no_stack, strict_stack)
+    labels = constraint_labels(no_flip, bottom_metric, no_stack, strict_stack, packer)
     if not fits and labels:
         note = baseline_note(container, boxes, threshold, stats['placed'], labels)
     plan = json.loads(build_json_bytes(packer, params.get('ship_no', '')))

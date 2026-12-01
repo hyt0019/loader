@@ -103,6 +103,32 @@ class ServerApiTests(unittest.TestCase):
         # 参考值不能为负
         self.assertEqual(self.client.post('/api/jobs', json={**job, 'side_gap': -1}).status_code, 422)
 
+    def test_job_with_reducible_rows(self):
+        # 1 m 立方体里 7 个 0.5 m 大方块 + 20 个 0.25 m 小方块装不下：只许少装大方块
+        rows = [{**ROW, 'l': 0.5, 'w': 0.5, 'h': 0.5, 'n': 7, 'desc': '大方块', 'reducible': True},
+                {**ROW, 'l': 0.25, 'w': 0.25, 'h': 0.25, 'n': 20, 'desc': '小方块'}]
+        job = {**JOB, 'container': [1.0, 1.0, 1.0], 'rows': rows}
+        done = self.wait(self.client.post('/api/jobs', json=job).json()['id'])
+        self.assertEqual(done['status'], 'done', done.get('error'))
+        result = done['result']
+        self.assertFalse(result['fits'])
+        self.assertIn('只少装了「大方块」2 件', result['msg'])
+        plan = result['plan']
+        self.assertEqual([box[10] for box in plan['boxes']], [True, False])
+        placed = [item['box_info']['input_order'] for item in plan['packing_plan']]
+        self.assertEqual((placed.count(0), placed.count(1)), (5, 20))
+        # 方案 Excel 导出再导入，可少装标记回到清单
+        xlsx = self.client.post('/api/plan/xlsx', json={'plan': plan, 'stats': result['stats']})
+        self.assertEqual(xlsx.status_code, 200)
+        imported = self.client.post('/api/plan/import', files={
+            'file': ('plan.xlsx', io.BytesIO(xlsx.content),
+                     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}).json()
+        self.assertEqual([row['reducible'] for row in imported['rows']], [True, False])
+        # 一种都没勾：默认最后一种（小方块）可少装
+        rows[0]['reducible'] = False
+        done = self.wait(self.client.post('/api/jobs', json=job).json()['id'])
+        self.assertIn('默认只少装清单最后一种', done['result']['msg'])
+
     def test_cancel_stops_job(self):
         job_id = self.client.post('/api/jobs', json={**JOB, 'mode': 'enhanced'}).json()['id']
         snap = self.client.post(f'/api/jobs/{job_id}/cancel').json()
